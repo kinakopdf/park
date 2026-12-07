@@ -1,0 +1,1220 @@
+package jp.kinako.house;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.DownloadManager;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.Insets;
+import android.graphics.Typeface;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Message;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.MenuItem;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.inputmethod.EditorInfo;
+import android.webkit.CookieManager;
+import android.webkit.DownloadListener;
+import android.webkit.PermissionRequest;
+import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.PopupMenu;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+import android.widget.Toast;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.util.Properties;
+
+/**
+ * One tab = one Activity + one KeepAliveService in its own process (:tab1..:tab3),
+ * with an isolated WebView data directory (setDataDirectorySuffix).
+ *
+ * v2.0 upgrades:
+ *  - Built-in In-App Browser (per-tab isolated cookies/session, URL bar, nav controls)
+ *  - Foreground Service Keep-Alive toggle (keeps Muse & In-App Browser alive with screen off)
+ *  - Atomic multi-process tabnames.properties writes
+ *  - DownloadManager support, window.open() handling, mic permission dialog
+ *  - Deterministic WindowInsets (API 30+), Predictive Back (API 33+), leak-free onDestroy()
+ */
+public abstract class BaseTabActivity extends Activity {
+
+    protected abstract int tabIndex(); // 1..3
+
+    private static final int FILE_CHOOSER_REQUEST = 1001;
+    private static final int NOTIF_PERM_REQUEST = 1002;
+    private static final int MEDIA_PERM_REQUEST = 1003;
+
+    private static final String DEFAULT_BROWSER_URL = "https://www.google.com/";
+
+    private TabWebViewHolder holder;
+    private WebView museWebView;
+    private WebView browserWebView;
+    private FrameLayout webContainer;
+
+    // In-App Browser top toolbar
+    private LinearLayout browserToolbar;
+    private EditText urlInput;
+    private ProgressBar browserProgress;
+    private Button btnBack;
+    private Button btnForward;
+
+    // Keep-Alive status strip & bottom tab bar
+    private TextView keepAliveBanner;
+    private Button[] tabButtons = new Button[3];
+    private Button browserToggleButton;
+    private Button menuButton;
+
+    private boolean openedBrowserFromMuseLink;
+    private ValueCallback<Uri[]> filePathCallback;
+    private PermissionRequest pendingPermissionRequest;
+    private Object backInvokedCallback; // OnBackInvokedCallback on API 33+
+
+    private static Properties cachedNames;
+    private static long cachedNamesMtime = -1;
+    private static long cachedNamesSize = -1;
+
+    private static Class<?> activityClassForTab(int i) {
+        switch (i) {
+            case 2: return Tab2Activity.class;
+            case 3: return Tab3Activity.class;
+            default: return Tab1Activity.class;
+        }
+    }
+
+    private static Class<?> serviceClassForTab(int i) {
+        switch (i) {
+            case 2: return Tab2KeepAliveService.class;
+            case 3: return Tab3KeepAliveService.class;
+            default: return Tab1KeepAliveService.class;
+        }
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        getWindow().setSoftInputMode(
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+
+        holder = TabWebViewHolder.getOrCreate(getApplicationContext(), tabIndex());
+        holder.attachContext(this);
+        museWebView = holder.getMuseWebView();
+        browserWebView = holder.getBrowserWebView();
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.parseColor("#F3E9D7"));
+
+        // On API 30+, opt into edge-to-edge explicitly so systemBars + ime insets
+        // are applied once without double-padding. On API 26-29, standard adjustResize handles it.
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override
+                public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                    Insets sys = insets.getInsets(
+                            WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
+                    v.setPadding(sys.left, sys.top, sys.right, sys.bottom);
+                    return WindowInsets.CONSUMED;
+                }
+            });
+        }
+
+        // 1) Compact Keep-Alive status strip (shown only when screen-off keep-alive is ON)
+        keepAliveBanner = new TextView(this);
+        keepAliveBanner.setText("● バックグラウンド常駐 ON（画面オフでも動作維持）");
+        keepAliveBanner.setTextColor(Color.WHITE);
+        keepAliveBanner.setBackgroundColor(Color.parseColor("#2E7D32"));
+        keepAliveBanner.setTextSize(11f);
+        keepAliveBanner.setGravity(Gravity.CENTER);
+        keepAliveBanner.setPadding(12, 4, 12, 4);
+        keepAliveBanner.setVisibility(View.GONE);
+        root.addView(keepAliveBanner, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 2) In-App Browser toolbar (visible only when in Browser mode)
+        buildBrowserToolbar(root);
+
+        // 3) Main container holding Muse WebView and In-App Browser WebView
+        webContainer = new FrameLayout(this);
+        detachFromParent(museWebView);
+        detachFromParent(browserWebView);
+        webContainer.addView(museWebView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        webContainer.addView(browserWebView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(webContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // 4) Bottom tab bar
+        buildBottomBar(root);
+
+        setContentView(root);
+
+        // Configure WebView clients for both Muse and In-App Browser
+        configureMuseWebView();
+        configureBrowserWebView();
+
+        // Sync UI immediately if the user taps "停止" on the foreground notification
+        holder.setKeepAliveStateListener(new TabWebViewHolder.KeepAliveStateListener() {
+            @Override
+            public void onKeepAliveStateChanged(boolean enabled) {
+                if (!isFinishing() && !isDestroyed()) {
+                    syncUiState();
+                }
+            }
+        });
+
+        if (!holder.isMuseLoaded()) {
+            if (savedInstanceState != null) {
+                museWebView.restoreState(savedInstanceState);
+            } else {
+                museWebView.loadUrl("https://muse.ai/");
+            }
+            holder.markMuseLoaded();
+        }
+
+        // Predictive Back (API 33+, enabled via android:enableOnBackInvokedCallback="true")
+        if (Build.VERSION.SDK_INT >= 33) {
+            OnBackInvokedCallback cb = new OnBackInvokedCallback() {
+                @Override
+                public void onBackInvoked() {
+                    handleBackNavigation();
+                }
+            };
+            backInvokedCallback = cb;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+        }
+
+        syncUiState();
+    }
+
+    private void buildBrowserToolbar(LinearLayout root) {
+        browserToolbar = new LinearLayout(this);
+        browserToolbar.setOrientation(LinearLayout.VERTICAL);
+        browserToolbar.setBackgroundColor(Color.parseColor("#EDE3D2"));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(6, 4, 6, 4);
+
+        btnBack = makeSmallBarButton("←");
+        btnBack.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (browserWebView != null && browserWebView.canGoBack()) {
+                    browserWebView.goBack();
+                }
+            }
+        });
+        row.addView(btnBack);
+
+        btnForward = makeSmallBarButton("→");
+        btnForward.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (browserWebView != null && browserWebView.canGoForward()) {
+                    browserWebView.goForward();
+                }
+            }
+        });
+        row.addView(btnForward);
+
+        urlInput = new EditText(this);
+        urlInput.setSingleLine(true);
+        urlInput.setHint("URL または検索語");
+        urlInput.setTextSize(13f);
+        urlInput.setImeOptions(EditorInfo.IME_ACTION_GO);
+        urlInput.setBackgroundColor(Color.WHITE);
+        urlInput.setPadding(16, 10, 16, 10);
+        urlInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                if (actionId == EditorInfo.IME_ACTION_GO
+                        || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                        && event.getAction() == KeyEvent.ACTION_DOWN)) {
+                    navigateBrowserInput(v.getText().toString());
+                    return true;
+                }
+                return false;
+            }
+        });
+        LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        urlLp.setMargins(6, 0, 6, 0);
+        row.addView(urlInput, urlLp);
+
+        Button btnChrome = makeSmallBarButton("↗");
+        btnChrome.setContentDescription("外部ブラウザで開く");
+        btnChrome.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                openCurrentBrowserUrlExternally();
+            }
+        });
+        row.addView(btnChrome);
+
+        Button btnClose = makeSmallBarButton("×");
+        btnClose.setContentDescription("Museに戻る");
+        btnClose.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                setBrowserVisible(false);
+            }
+        });
+        row.addView(btnClose);
+
+        browserToolbar.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        browserProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        browserProgress.setMax(100);
+        browserProgress.setVisibility(View.GONE);
+        browserToolbar.addView(browserProgress, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 6));
+
+        browserToolbar.setVisibility(View.GONE);
+        root.addView(browserToolbar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private Button makeSmallBarButton(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(14f);
+        b.setFocusable(false);
+        b.setFocusableInTouchMode(false);
+        b.setPadding(12, 4, 12, 4);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setBackgroundColor(Color.TRANSPARENT);
+        b.setTextColor(Color.parseColor("#5B4636"));
+        return b;
+    }
+
+    private void buildBottomBar(LinearLayout root) {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setBackgroundColor(Color.parseColor("#F3E9D7"));
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+
+        for (int i = 1; i <= 3; i++) {
+            final int target = i;
+            Button b = new Button(this);
+            b.setFocusable(false);
+            b.setFocusableInTouchMode(false);
+            b.setSingleLine(true);
+            b.setEllipsize(TextUtils.TruncateAt.END);
+            b.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            if (i != tabIndex()) {
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { switchTab(target); }
+                });
+            } else {
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (holder.isBrowserVisible()) {
+                            setBrowserVisible(false);
+                        }
+                    }
+                });
+            }
+            b.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override public boolean onLongClick(View v) {
+                    showRenameDialog(target);
+                    return true;
+                }
+            });
+            tabButtons[i - 1] = b;
+            bar.addView(b);
+        }
+
+        browserToggleButton = new Button(this);
+        browserToggleButton.setFocusable(false);
+        browserToggleButton.setFocusableInTouchMode(false);
+        browserToggleButton.setText("🌐");
+        browserToggleButton.setTextColor(Color.parseColor("#5B4636"));
+        browserToggleButton.setBackgroundColor(Color.TRANSPARENT);
+        browserToggleButton.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.55f));
+        browserToggleButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                toggleInAppBrowser();
+            }
+        });
+        bar.addView(browserToggleButton);
+
+        menuButton = new Button(this);
+        menuButton.setFocusable(false);
+        menuButton.setFocusableInTouchMode(false);
+        menuButton.setText("⋮");
+        menuButton.setTextSize(18f);
+        menuButton.setTextColor(Color.parseColor("#5B4636"));
+        menuButton.setBackgroundColor(Color.TRANSPARENT);
+        menuButton.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.45f));
+        menuButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showActionMenu(v);
+            }
+        });
+        bar.addView(menuButton);
+
+        root.addView(bar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void configureMuseWebView() {
+        museWebView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (!request.isForMainFrame()) {
+                    return false;
+                }
+                Uri uri = request.getUrl();
+                String scheme = uri.getScheme();
+                if ("http".equals(scheme) || "https".equals(scheme)) {
+                    if (isInternalHost(uri.getHost())) {
+                        return false; // stay inside Muse WebView
+                    }
+                    if (request.isRedirect()) {
+                        String currentHost = view.getUrl() != null
+                                ? Uri.parse(view.getUrl()).getHost() : null;
+                        boolean fromContent = currentHost != null
+                                && (currentHost.equals("muse.ai")
+                                || currentHost.endsWith(".muse.ai"));
+                        if (!fromContent) {
+                            return false; // sign-in detour redirect stays inside
+                        }
+                    }
+                    // Open external links in the built-in In-App Browser
+                    openedBrowserFromMuseLink = true;
+                    openInAppBrowser(uri.toString());
+                    return true;
+                }
+                openExternalUri(uri);
+                return true;
+            }
+        });
+        museWebView.setWebChromeClient(createSharedChromeClient(false));
+        museWebView.setDownloadListener(createDownloadListener());
+    }
+
+    private void configureBrowserWebView() {
+        browserWebView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (!request.isForMainFrame()) {
+                    return false;
+                }
+                Uri uri = request.getUrl();
+                String scheme = uri.getScheme();
+                if ("http".equals(scheme) || "https".equals(scheme)) {
+                    return false; // navigate inside In-App Browser
+                }
+                openExternalUri(uri);
+                return true;
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                syncBrowserAddressBar(url);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                syncBrowserAddressBar(url);
+            }
+
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                super.doUpdateVisitedHistory(view, url, isReload);
+                syncBrowserAddressBar(url);
+            }
+        });
+        browserWebView.setWebChromeClient(createSharedChromeClient(true));
+        browserWebView.setDownloadListener(createDownloadListener());
+    }
+
+    private void syncBrowserAddressBar(String url) {
+        if (urlInput != null && !urlInput.hasFocus() && url != null) {
+            urlInput.setText(url);
+        }
+        updateBrowserNavButtons();
+    }
+
+    private WebChromeClient createSharedChromeClient(final boolean isBrowser) {
+        return new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                if (isBrowser && browserProgress != null) {
+                    browserProgress.setProgress(newProgress);
+                    browserProgress.setVisibility(
+                            newProgress >= 100 ? View.GONE : View.VISIBLE);
+                }
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog,
+                    boolean isUserGesture, Message resultMsg) {
+                if (isFinishing() || isDestroyed()) {
+                    return false;
+                }
+                // Capture target="_blank" / window.open() URL and route cleanly,
+                // with a 10-second timeout fallback so un-navigated transportViews never leak.
+                final WebView transportView = new WebView(getApplicationContext());
+                final boolean[] destroyed = new boolean[]{false};
+                final Runnable cleanup = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!destroyed[0]) {
+                            destroyed[0] = true;
+                            transportView.destroy();
+                        }
+                    }
+                };
+                transportView.postDelayed(cleanup, 10_000L);
+                transportView.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                        Uri u = req.getUrl();
+                        String url = u != null ? u.toString() : null;
+                        if (url != null && !isFinishing() && !isDestroyed()) {
+                            if (!isBrowser && isInternalHost(u.getHost())) {
+                                museWebView.loadUrl(url);
+                            } else {
+                                if (!isBrowser) openedBrowserFromMuseLink = true;
+                                openInAppBrowser(url);
+                            }
+                        }
+                        v.removeCallbacks(cleanup);
+                        cleanup.run();
+                        return true;
+                    }
+                });
+                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(transportView);
+                resultMsg.sendToTarget();
+                return true;
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView view,
+                    ValueCallback<Uri[]> callback,
+                    FileChooserParams params) {
+                if (isFinishing() || isDestroyed()) {
+                    return false;
+                }
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                }
+                filePathCallback = callback;
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                if (params != null && params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                }
+                try {
+                    startActivityForResult(intent, FILE_CHOOSER_REQUEST);
+                } catch (Exception e) {
+                    filePathCallback = null;
+                    return false;
+                }
+                return true;
+            }
+
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || isDestroyed()) {
+                            request.deny();
+                            return;
+                        }
+                        handleWebPermissionRequest(request);
+                    }
+                });
+            }
+        };
+    }
+
+    private void handleWebPermissionRequest(final PermissionRequest request) {
+        Uri origin = request.getOrigin();
+        String host = origin != null ? origin.getHost() : "";
+        boolean audioRequested = false;
+        for (String res : request.getResources()) {
+            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                audioRequested = true;
+            }
+        }
+        if (!audioRequested) {
+            request.deny();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("マイクの使用許可")
+                .setMessage(host + " がマイクの使用を求めています。許可しますか？")
+                .setPositiveButton("許可", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                                == PackageManager.PERMISSION_GRANTED) {
+                            request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                        } else {
+                            if (pendingPermissionRequest != null) {
+                                pendingPermissionRequest.deny();
+                            }
+                            pendingPermissionRequest = request;
+                            requestPermissions(
+                                    new String[]{Manifest.permission.RECORD_AUDIO},
+                                    MEDIA_PERM_REQUEST);
+                        }
+                    }
+                })
+                .setNegativeButton("拒否", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        request.deny();
+                    }
+                })
+                .setCancelable(false)
+                .show();
+    }
+
+    private DownloadListener createDownloadListener() {
+        return new DownloadListener() {
+            @Override
+            public void onDownloadStart(String url, String userAgent,
+                    String contentDisposition, String mimetype, long contentLength) {
+                if (url == null) return;
+                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    openExternalUri(Uri.parse(url));
+                    return;
+                }
+                try {
+                    DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                    String cookies = CookieManager.getInstance().getCookie(url);
+                    if (cookies != null) {
+                        req.addRequestHeader("Cookie", cookies);
+                    }
+                    if (userAgent != null) {
+                        req.addRequestHeader("User-Agent", userAgent);
+                    }
+                    String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
+                    req.setTitle(fileName);
+                    req.setDescription("ハウスからダウンロード中");
+                    req.setNotificationVisibility(
+                            DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    req.setDestinationInExternalPublicDir(
+                            Environment.DIRECTORY_DOWNLOADS, fileName);
+                    DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                    if (dm != null) {
+                        dm.enqueue(req);
+                        Toast.makeText(BaseTabActivity.this,
+                                "ダウンロード開始: " + fileName, Toast.LENGTH_SHORT).show();
+                    }
+                } catch (Exception e) {
+                    openExternalUri(Uri.parse(url));
+                }
+            }
+        };
+    }
+
+    private void openInAppBrowser(String url) {
+        if (browserWebView != null && url != null) {
+            browserWebView.loadUrl(url);
+            if (urlInput != null) {
+                urlInput.setText(url);
+            }
+        }
+        setBrowserVisible(true);
+    }
+
+    private void toggleInAppBrowser() {
+        boolean next = !holder.isBrowserVisible();
+        if (next && (browserWebView.getUrl() == null || browserWebView.getUrl().isEmpty())) {
+            browserWebView.loadUrl(DEFAULT_BROWSER_URL);
+        }
+        setBrowserVisible(next);
+    }
+
+    private void setBrowserVisible(boolean visible) {
+        boolean returningToMuse = !visible && holder.isBrowserVisible() && openedBrowserFromMuseLink;
+        if (!visible) {
+            openedBrowserFromMuseLink = false;
+        }
+        holder.setBrowserVisible(visible);
+        syncUiState();
+        // Repair muse.ai blank page if a link tap left an empty intermediate state
+        if (returningToMuse && museWebView != null) {
+            final WebView wv = museWebView;
+            wv.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (isFinishing() || isDestroyed()) return;
+                    wv.evaluateJavascript(
+                            "(function(){return document.body ? "
+                                    + "document.body.innerText.trim().length : 0;})()",
+                            new ValueCallback<String>() {
+                                @Override
+                                public void onReceiveValue(String value) {
+                                    long len = -1;
+                                    if ("null".equals(value)) {
+                                        len = 0;
+                                    } else {
+                                        try {
+                                            len = Long.parseLong(value);
+                                        } catch (Exception ignored) {
+                                        }
+                                    }
+                                    if (len >= 0 && len < 2) {
+                                        if (wv.canGoBack()) {
+                                            wv.goBack();
+                                        } else {
+                                            wv.reload();
+                                        }
+                                    }
+                                }
+                            });
+                }
+            }, 400);
+        }
+    }
+
+    private void navigateBrowserInput(String raw) {
+        if (raw == null) return;
+        String q = raw.trim();
+        if (q.isEmpty()) return;
+        String targetUrl;
+        if (q.startsWith("http://") || q.startsWith("https://")) {
+            targetUrl = q;
+        } else if (q.contains(".") && !q.contains(" ")) {
+            targetUrl = "https://" + q;
+        } else {
+            targetUrl = "https://www.google.com/search?q=" + Uri.encode(q);
+        }
+        browserWebView.loadUrl(targetUrl);
+    }
+
+    private void openCurrentBrowserUrlExternally() {
+        WebView active = holder.isBrowserVisible() ? browserWebView : museWebView;
+        String url = active != null ? active.getUrl() : null;
+        if (url != null && !url.isEmpty()) {
+            openExternalUri(Uri.parse(url));
+        }
+    }
+
+    private void openExternalUri(Uri uri) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void showActionMenu(View anchor) {
+        PopupMenu popup = new PopupMenu(this, anchor);
+        final int ID_RELOAD = 1;
+        final int ID_KEEP_ALIVE = 2;
+        final int ID_BATTERY = 3;
+        final int ID_CHROME = 4;
+        final int ID_RENAME = 5;
+        final int ID_BRIDGE = 6;
+
+        popup.getMenu().add(0, ID_RELOAD, 0, "再読込");
+        popup.getMenu().add(0, ID_KEEP_ALIVE, 1,
+                holder.isKeepAliveEnabled()
+                        ? "画面オフ常駐: ON（タップで停止）"
+                        : "画面オフ常駐: OFF（タップで開始）");
+        popup.getMenu().add(0, ID_BRIDGE, 2, "自動操作ブリッジ設定（Muse VM連携）");
+        popup.getMenu().add(0, ID_BATTERY, 3, "バッテリー最適化を除外（Doze対策）");
+        popup.getMenu().add(0, ID_CHROME, 4, "現在のページを外部ブラウザで開く");
+        popup.getMenu().add(0, ID_RENAME, 5, "このタブの名前を変更");
+
+        popup.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
+            @Override
+            public boolean onMenuItemClick(MenuItem item) {
+                switch (item.getItemId()) {
+                    case ID_RELOAD:
+                        WebView active = holder.isBrowserVisible() ? browserWebView : museWebView;
+                        if (active != null) active.reload();
+                        return true;
+                    case ID_KEEP_ALIVE:
+                        if (holder.isKeepAliveEnabled()) {
+                            stopKeepAliveService();
+                        } else {
+                            requestStartKeepAlive();
+                        }
+                        return true;
+                    case ID_BATTERY:
+                        requestIgnoreBatteryOptimizations();
+                        return true;
+                    case ID_CHROME:
+                        openCurrentBrowserUrlExternally();
+                        return true;
+                    case ID_BRIDGE:
+                        showBridgeConfigDialog();
+                        return true;
+                    case ID_RENAME:
+                        showRenameDialog(tabIndex());
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
+        popup.show();
+    }
+
+    private void requestStartKeepAlive() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(
+                    new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                    NOTIF_PERM_REQUEST);
+            return;
+        }
+        startKeepAliveService();
+    }
+
+    private void startKeepAliveService() {
+        Intent intent = new Intent(this, serviceClassForTab(tabIndex()));
+        intent.setAction(BaseKeepAliveService.ACTION_START);
+        intent.putExtra(BaseKeepAliveService.EXTRA_TAB_NAME, tabName(tabIndex()));
+        try {
+            startForegroundService(intent);
+        } catch (RuntimeException e) {
+            holder.setKeepAliveEnabled(false);
+            syncUiState();
+            Toast.makeText(this,
+                    "OSの制限により常駐を開始できませんでした（時間をおいて再度お試しください）",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        holder.setKeepAliveEnabled(true);
+        holder.keepWebViewsRunning();
+        syncUiState();
+        Toast.makeText(this,
+                "画面オフ常駐を ON にしました（通知からいつでも停止できます）",
+                Toast.LENGTH_SHORT).show();
+    }
+
+    private void stopKeepAliveService() {
+        Intent intent = new Intent(this, serviceClassForTab(tabIndex()));
+        intent.setAction(BaseKeepAliveService.ACTION_STOP);
+        startService(intent);
+        holder.setKeepAliveEnabled(false);
+        syncUiState();
+        Toast.makeText(this, "画面オフ常駐を OFF にしました", Toast.LENGTH_SHORT).show();
+    }
+
+    private void showBridgeConfigDialog() {
+        BridgeConfig current = BridgeConfig.load(this, tabIndex());
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(36, 20, 36, 8);
+
+        TextView statusView = new TextView(this);
+        statusView.setText("現在の状態: " + BaseKeepAliveService.getCurrentBridgeStatus());
+        statusView.setTextSize(12f);
+        statusView.setTextColor(Color.parseColor("#2E7D32"));
+        statusView.setPadding(0, 0, 0, 16);
+        box.addView(statusView);
+
+        final CheckBox cbEnable = new CheckBox(this);
+        cbEnable.setText("自動操作ブリッジを有効化（画面オフ常駐を自動ON）");
+        cbEnable.setChecked(current.enabled);
+        box.addView(cbEnable);
+
+        final EditText inputToken = new EditText(this);
+        inputToken.setSingleLine(true);
+        inputToken.setHint("合言葉 / トークン（必須）");
+        inputToken.setText(current.token);
+        box.addView(inputToken);
+
+        final EditText inputUrl = new EditText(this);
+        inputUrl.setSingleLine(true);
+        inputUrl.setHint("GAS 中継 URL (https://script.google.com/macros/s/.../exec)");
+        inputUrl.setText(current.relayUrl);
+        box.addView(inputUrl);
+
+        final CheckBox cbEval = new CheckBox(this);
+        cbEval.setText("任意の JS 実行 (eval) を許可（上級者向け）");
+        cbEval.setChecked(current.allowEval);
+        box.addView(cbEval);
+
+        new AlertDialog.Builder(this)
+                .setTitle("自動操作ブリッジ設定（タブ" + tabIndex() + "）")
+                .setView(box)
+                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        boolean enabled = cbEnable.isChecked();
+                        String url = inputUrl.getText().toString().trim();
+                        String tok = inputToken.getText().toString().trim();
+                        boolean allowEval = cbEval.isChecked();
+                        if (enabled && tok.isEmpty()) {
+                            Toast.makeText(BaseTabActivity.this,
+                                    "有効化するには合言葉（トークン）を入力してください",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        if (enabled && !url.isEmpty() && !url.startsWith("https://")) {
+                            Toast.makeText(BaseTabActivity.this,
+                                    "カスタム中継 URL は https:// で始めるか、空欄（ntfy.sh）にしてください",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        BridgeConfig next = new BridgeConfig(enabled, url, tok, allowEval);
+                        BridgeConfig.save(BaseTabActivity.this, tabIndex(), next);
+                        if (enabled) {
+                            if (holder.isKeepAliveEnabled()) {
+                                Intent reloadIntent = new Intent(BaseTabActivity.this,
+                                        serviceClassForTab(tabIndex()));
+                                reloadIntent.setAction(BaseKeepAliveService.ACTION_RELOAD_BRIDGE);
+                                startService(reloadIntent);
+                            } else {
+                                requestStartKeepAlive();
+                            }
+                            Toast.makeText(BaseTabActivity.this,
+                                    "ブリッジ設定を保存しました", Toast.LENGTH_SHORT).show();
+                        } else if (holder.isKeepAliveEnabled()) {
+                            Intent reloadIntent = new Intent(BaseTabActivity.this,
+                                    serviceClassForTab(tabIndex()));
+                            reloadIntent.setAction(BaseKeepAliveService.ACTION_RELOAD_BRIDGE);
+                            startService(reloadIntent);
+                            Toast.makeText(BaseTabActivity.this,
+                                    "ブリッジを OFF にしました", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                })
+                .setNegativeButton("キャンセル", null)
+                .show();
+    }
+
+    private void requestIgnoreBatteryOptimizations() {
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
+            Toast.makeText(this, "すでにバッテリー最適化から除外されています", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void syncUiState() {
+        boolean browserMode = holder.isBrowserVisible();
+        if (museWebView != null) {
+            museWebView.setVisibility(browserMode ? View.GONE : View.VISIBLE);
+        }
+        if (browserWebView != null) {
+            browserWebView.setVisibility(browserMode ? View.VISIBLE : View.GONE);
+        }
+        if (browserToolbar != null) {
+            browserToolbar.setVisibility(browserMode ? View.VISIBLE : View.GONE);
+        }
+        if (browserToggleButton != null) {
+            browserToggleButton.setBackgroundColor(
+                    browserMode ? Color.parseColor("#E7CD9F") : Color.TRANSPARENT);
+        }
+        if (keepAliveBanner != null) {
+            keepAliveBanner.setVisibility(
+                    holder.isKeepAliveEnabled() ? View.VISIBLE : View.GONE);
+        }
+        if (browserMode && urlInput != null && !urlInput.hasFocus() && browserWebView.getUrl() != null) {
+            urlInput.setText(browserWebView.getUrl());
+        }
+        updateBrowserNavButtons();
+        refreshTabLabels();
+    }
+
+    private void updateBrowserNavButtons() {
+        if (btnBack != null && browserWebView != null) {
+            btnBack.setAlpha(browserWebView.canGoBack() ? 1.0f : 0.35f);
+        }
+        if (btnForward != null && browserWebView != null) {
+            btnForward.setAlpha(browserWebView.canGoForward() ? 1.0f : 0.35f);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == NOTIF_PERM_REQUEST) {
+            startKeepAliveService();
+        } else if (requestCode == MEDIA_PERM_REQUEST && pendingPermissionRequest != null) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                pendingPermissionRequest.grant(
+                        new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+            } else {
+                pendingPermissionRequest.deny();
+            }
+            pendingPermissionRequest = null;
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != FILE_CHOOSER_REQUEST || filePathCallback == null) {
+            return;
+        }
+        Uri[] results = null;
+        if (resultCode == RESULT_OK && data != null) {
+            if (data.getClipData() != null) {
+                int n = data.getClipData().getItemCount();
+                results = new Uri[n];
+                for (int i = 0; i < n; i++) {
+                    results[i] = data.getClipData().getItemAt(i).getUri();
+                }
+            } else if (data.getData() != null) {
+                results = new Uri[]{data.getData()};
+            }
+        }
+        filePathCallback.onReceiveValue(results);
+        filePathCallback = null;
+    }
+
+    private static boolean isInternalHost(String host) {
+        if (host == null) return false;
+        return host.equals("muse.ai") || host.endsWith(".muse.ai")
+                || host.equals("meta.ai") || host.endsWith(".meta.ai")
+                || host.equals("meta.com") || host.endsWith(".meta.com")
+                || host.equals("facebook.com") || host.endsWith(".facebook.com")
+                || host.equals("accounts.google.com")
+                || host.equals("appleid.apple.com");
+    }
+
+    private File namesFile() {
+        return new File(getFilesDir(), "tabnames.properties");
+    }
+
+    private Properties loadNames() {
+        File f = namesFile();
+        long mtime = f.exists() ? f.lastModified() : -1;
+        long size = f.exists() ? f.length() : -1;
+        if (cachedNames != null && mtime == cachedNamesMtime && size == cachedNamesSize) {
+            return cachedNames;
+        }
+        Properties p = new Properties();
+        if (f.exists()) {
+            try (FileInputStream in = new FileInputStream(f)) {
+                p.load(in);
+            } catch (Exception ignored) {
+            }
+        }
+        cachedNames = p;
+        cachedNamesMtime = mtime;
+        cachedNamesSize = size;
+        return p;
+    }
+
+    private String tabName(int i) {
+        String name = loadNames().getProperty("tab" + i);
+        if (name == null || name.trim().isEmpty()) {
+            return "タブ" + i;
+        }
+        return name;
+    }
+
+    /**
+     * Atomic write (temp file + rename) so concurrent tab processes never read a half-written file.
+     */
+    private void saveTabName(int i, String name) {
+        File target = namesFile();
+        File tmp = new File(getFilesDir(), "tabnames.properties.tmp." + android.os.Process.myPid());
+        try {
+            Properties p = loadNames();
+            p.setProperty("tab" + i, name);
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                p.store(out, "Muse house tab names");
+                out.getFD().sync();
+            }
+            if (!tmp.renameTo(target)) {
+                try (FileOutputStream out = new FileOutputStream(target)) {
+                    p.store(out, "Muse house tab names");
+                }
+                tmp.delete();
+            }
+            cachedNames = p;
+            cachedNamesMtime = target.lastModified();
+            cachedNamesSize = target.length();
+        } catch (Exception ignored) {
+            if (tmp.exists()) tmp.delete();
+        }
+    }
+
+    private void refreshTabLabels() {
+        for (int i = 1; i <= 3; i++) {
+            Button b = tabButtons[i - 1];
+            if (b == null) continue;
+            if (i == tabIndex()) {
+                b.setText("● " + tabName(i));
+                b.setTypeface(null, Typeface.BOLD);
+                b.setTextColor(Color.parseColor("#5B4636"));
+                b.setBackgroundColor(Color.parseColor("#E7CD9F"));
+            } else {
+                b.setText(tabName(i));
+                b.setTypeface(null, Typeface.NORMAL);
+                b.setTextColor(Color.parseColor("#5B4636"));
+                b.setBackgroundColor(Color.TRANSPARENT);
+            }
+        }
+    }
+
+    private void showRenameDialog(final int target) {
+        final EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setText(tabName(target));
+        input.setSelectAllOnFocus(true);
+        new AlertDialog.Builder(this)
+                .setTitle("タブ" + target + " の名前")
+                .setMessage("そのタブで使う Muse の名前など、好きな名前を付けられます。")
+                .setView(input)
+                .setPositiveButton("変更", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        String name = input.getText().toString().trim();
+                        if (!name.isEmpty()) {
+                            if (name.codePointCount(0, name.length()) > 12) {
+                                name = name.substring(0, name.offsetByCodePoints(0, 12));
+                            }
+                            saveTabName(target, name);
+                            refreshTabLabels();
+                        }
+                    }
+                })
+                .setNegativeButton("キャンセル", null)
+                .show();
+    }
+
+    private void switchTab(int target) {
+        Intent intent = new Intent(this, activityClassForTab(target));
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        startActivity(intent);
+    }
+
+    private void handleBackNavigation() {
+        if (holder.isBrowserVisible()) {
+            if (browserWebView != null && browserWebView.canGoBack()) {
+                browserWebView.goBack();
+            } else {
+                setBrowserVisible(false);
+            }
+            return;
+        }
+        if (museWebView != null && museWebView.canGoBack()) {
+            museWebView.goBack();
+            return;
+        }
+        finish();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (Build.VERSION.SDK_INT < 33) {
+            handleBackNavigation();
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (museWebView != null) {
+            museWebView.saveState(outState);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        CookieManager.getInstance().flush();
+        if (!holder.isKeepAliveEnabled()) {
+            holder.pauseWebViews();
+        } else {
+            holder.keepWebViewsRunning();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        holder.attachContext(this);
+        holder.keepWebViewsRunning();
+        syncUiState();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (filePathCallback != null) {
+            filePathCallback.onReceiveValue(null);
+            filePathCallback = null;
+        }
+        if (pendingPermissionRequest != null) {
+            pendingPermissionRequest.deny();
+            pendingPermissionRequest = null;
+        }
+        if (Build.VERSION.SDK_INT >= 33 && backInvokedCallback instanceof OnBackInvokedCallback) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
+                    (OnBackInvokedCallback) backInvokedCallback);
+            backInvokedCallback = null;
+        }
+        detachFromParent(museWebView);
+        detachFromParent(browserWebView);
+        holder.detachFromActivity(getApplicationContext());
+        if (isFinishing() && !holder.isKeepAliveEnabled()) {
+            TabWebViewHolder.destroyInstance();
+        }
+        super.onDestroy();
+    }
+
+    private static void detachFromParent(View v) {
+        if (v != null && v.getParent() instanceof ViewGroup) {
+            ((ViewGroup) v.getParent()).removeView(v);
+        }
+    }
+}

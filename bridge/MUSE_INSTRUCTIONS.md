@@ -1,0 +1,57 @@
+# Muse へそのまま渡す説明文・指示書（ハウス v2.4 Google Apps Script サーバー不要版）
+
+以下をそのまま自分の Muse に渡して使ってください。
+
+---
+
+## このキット（ハウス v2.4）の仕組み
+
+- **サーバー契約不要・新規登録不要・無料・固定 URL** で、あなたの VM（Muse Secure VM）とユーザーのスマホ上の「ハウス」をつなぐ自動操作キットです。
+- 中継には、ユーザー自身の Google アカウントで作った **Google Apps Script（`https://script.google.com/macros/s/.../exec`）** を使います。
+- **Muse VM の egress プロキシをそのまま通過します**（`script.google.com` への通常 HTTPS 通信のみ）。`cloudflared`・Tailscale・SSH トンネル・`relay_server.py` の常駐はすべて不要です。
+- 通信の中身はすべて **ChaCha20 + HMAC-SHA256 + GZIP でエンドツーエンド暗号化（E2EE）** されるため、Apps Script 側には暗号文しか通りません。
+
+## 初回セットアップ手順
+
+### ステップ1：APK をビルドしてユーザーに渡す（Muse が実行）
+- 既存の `kinakopdf/house` の `app/res/`（アイコン）を残したまま、このキットの `app/` を上書きして `./app/build.sh` を実行し、`app/out/house.apk`（versionName 2.4）をユーザーに渡してインストールしてもらってください。
+
+### ステップ2：ユーザーに Google Apps Script をデプロイしてもらう（初回のみ約2分）
+- 同梱の `gas/Code.gs` をユーザーに渡し、次の手順でウェブアプリ URL を発行してもらってください：
+  1. `https://script.google.com/` を開き「新しいプロジェクト」を作成
+  2. デフォルトのコードを消して `gas/Code.gs` を貼り付けて保存
+  3. 右上「デプロイ」→「新しいデプロイ」→「ウェブアプリ」を選択
+     - 次のユーザーとして実行：**自分**
+     - アクセスできるユーザー：**全員**
+  4. 表示された `https://script.google.com/macros/s/.../exec` を Muse に伝える
+
+### ステップ3：初期設定と疎通確認（Muse が実行）
+```bash
+# ユーザーから受け取った GAS URL を登録し、合言葉を発行
+python3 bridge/house_browser.py init --gas-url "https://script.google.com/macros/s/.../exec"
+```
+- 出力された `secret`（`house-...`）をユーザーに伝え、スマホの「ハウス」で以下を設定してもらいます：
+  - 右下 `⋮` →「自動操作ブリッジ設定」
+  - 「自動操作ブリッジを有効化」を ON
+  - 「合言葉 / トークン」に `secret`、「中継 URL」に GAS の URL を貼り付けて保存
+  - 右下 `⋮` →「バッテリー最適化を除外（Doze対策）」も設定
+- 疎通確認：
+```bash
+python3 bridge/house_browser.py status
+python3 bridge/house_browser.py --tab 1 ping
+```
+- `status` で `online: true`、`ping` で `{"ok": true, ...}` が返れば開通完了です！
+
+## 日常のブラウザ自動操作コマンド（Muse が実行）
+
+```bash
+python3 bridge/house_browser.py --tab 1 open "https://example.com"
+python3 bridge/house_browser.py --tab 1 read
+python3 bridge/house_browser.py --tab 1 type 2 "検索キーワード"
+python3 bridge/house_browser.py --tab 1 click 5
+python3 bridge/house_browser.py --tab 1 scroll 600
+```
+
+## 安全ルール（必ず守ること）
+- 「購入」「注文確定」「決済」「支払」「送信」「削除」「退会」「解約」などの危険操作はスマホ側のガードで停止し `needsConfirmation: true` が返ります。必ずチャットでユーザーの承認を得てから `--confirm` を付けて再実行してください。
+- テスト中に合言葉（`secret`）をチャットに貼って露出した場合は、実運用前に `python3 bridge/house_browser.py init --force` で再発行し、スマホ側も差し替えてください。

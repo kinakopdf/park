@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""
+Zero-dependency Python 3 CLI for Muse Secure VM to control `house` (Android)
+In-App Browser without polluting the chat UI and WITHOUT any VPS / server rental.
+
+Recommended mode (Google Apps Script E2EE — passes Muse VM's egress proxy!):
+  1. Deploy gas/Code.gs at https://script.google.com/ (free, Google account only)
+  2. Run: python3 bridge/house_browser.py init --gas-url "https://script.google.com/macros/s/.../exec"
+  3. Paste the URL + generated secret into house -> ⋮ -> 自動操作ブリッジ設定
+  4. Run: python3 bridge/house_browser.py --tab 1 ping
+
+Also supports ntfy.sh E2EE mode and custom relay_server.py mode.
+"""
+
+import argparse
+import base64
+import gzip
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+DEFAULT_NTFY_BASE = "https://ntfy.sh"
+VERSION_BYTE = b"\x01"
+
+
+# ---------------------------------------------------------------------------
+# RFC 8439 ChaCha20 + HMAC-SHA256 + GZIP (bit-for-bit compatible with BridgeCrypto.java)
+# ---------------------------------------------------------------------------
+def _rotl32(v: int, c: int) -> int:
+    return ((v << c) & 0xFFFFFFFF) | (v >> (32 - c))
+
+
+def _chacha_block(state):
+    x = list(state)
+    for _ in range(10):
+        for a, b, c, d in ((0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15)):
+            x[a] = (x[a] + x[b]) & 0xFFFFFFFF; x[d] = _rotl32(x[d] ^ x[a], 16)
+            x[c] = (x[c] + x[d]) & 0xFFFFFFFF; x[b] = _rotl32(x[b] ^ x[c], 12)
+            x[a] = (x[a] + x[b]) & 0xFFFFFFFF; x[d] = _rotl32(x[d] ^ x[a], 8)
+            x[c] = (x[c] + x[d]) & 0xFFFFFFFF; x[b] = _rotl32(x[b] ^ x[c], 7)
+        for a, b, c, d in ((0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14)):
+            x[a] = (x[a] + x[b]) & 0xFFFFFFFF; x[d] = _rotl32(x[d] ^ x[a], 16)
+            x[c] = (x[c] + x[d]) & 0xFFFFFFFF; x[b] = _rotl32(x[b] ^ x[c], 12)
+            x[a] = (x[a] + x[b]) & 0xFFFFFFFF; x[d] = _rotl32(x[d] ^ x[a], 8)
+            x[c] = (x[c] + x[d]) & 0xFFFFFFFF; x[b] = _rotl32(x[b] ^ x[c], 7)
+    out = [(x[i] + state[i]) & 0xFFFFFFFF for i in range(16)]
+    return struct.pack("<16I", *out)
+
+
+def chacha20_xor(key: bytes, nonce: bytes, initial_counter: int, data: bytes) -> bytes:
+    constants = (0x61707865, 0x3320646E, 0x79622D32, 0x6B206574)
+    key_words = struct.unpack("<8I", key)
+    nonce_words = struct.unpack("<3I", nonce)
+    out = bytearray(len(data))
+    counter = initial_counter
+    for offset in range(0, len(data), 64):
+        state = list(constants) + list(key_words) + [counter & 0xFFFFFFFF] + list(nonce_words)
+        counter += 1
+        block = _chacha_block(state)
+        chunk = data[offset:offset + 64]
+        for i, b in enumerate(chunk):
+            out[offset + i] = b ^ block[i]
+    return bytes(out)
+
+
+def derive_topic(secret: str, direction: str, tab: int) -> str:
+    h = hashlib.sha256(f"house-v22-{direction}:{secret}:tab{tab}".encode("utf-8")).hexdigest()
+    return f"house-{direction}-{h[:24]}"
+
+
+def encrypt_json(secret: str, obj: dict) -> str:
+    plain = gzip.compress(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+    enc_key = hashlib.sha256(f"house-v22-enc:{secret}".encode("utf-8")).digest()
+    mac_key = hashlib.sha256(f"house-v22-mac:{secret}".encode("utf-8")).digest()
+    nonce = secrets.token_bytes(12)
+    cipher = chacha20_xor(enc_key, nonce, 1, plain)
+    body = VERSION_BYTE + nonce + cipher
+    tag = hmac.new(mac_key, body, hashlib.sha256).digest()
+    return base64.b64encode(body + tag).decode("ascii")
+
+
+def decrypt_json(secret: str, b64: str) -> dict:
+    raw = base64.b64decode(b64.strip())
+    if len(raw) < 1 + 12 + 32:
+        raise ValueError("payload too short")
+    if raw[0:1] != VERSION_BYTE:
+        raise ValueError("unsupported version")
+    body, given_tag = raw[:-32], raw[-32:]
+    mac_key = hashlib.sha256(f"house-v22-mac:{secret}".encode("utf-8")).digest()
+    expected_tag = hmac.new(mac_key, body, hashlib.sha256).digest()
+    if not hmac.compare_digest(given_tag, expected_tag):
+        raise ValueError("MAC verification failed")
+    nonce = body[1:13]
+    cipher = body[13:]
+    enc_key = hashlib.sha256(f"house-v22-enc:{secret}".encode("utf-8")).digest()
+    plain = gzip.decompress(chacha20_xor(enc_key, nonce, 1, cipher))
+    return json.loads(plain.decode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Local config management (bridge/.house_config.json)
+# ---------------------------------------------------------------------------
+def config_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), ".house_config.json")
+
+
+def load_saved_config() -> dict:
+    path = config_path()
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_config(cfg: dict):
+    path = config_path()
+    old_umask = os.umask(0o077)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.chmod(path, 0o600)
+    finally:
+        os.umask(old_umask)
+
+
+def is_gas_url(url: str) -> bool:
+    u = (url or "").strip()
+    return u.startswith("https://script.google.com/") or u.startswith("https://script.googleusercontent.com/")
+
+
+# ---------------------------------------------------------------------------
+# Mode 1: Google Apps Script (script.google.com) E2EE transport
+# ---------------------------------------------------------------------------
+def gas_get_json(url: str, timeout: float = 20.0) -> dict:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def gas_post_json(url: str, payload: dict, timeout: float = 20.0) -> dict:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json; charset=utf-8", "Accept": "application/json"},
+        method="POST",
+    )
+    # urllib automatically follows GAS's 302 -> script.googleusercontent.com as GET
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def send_via_gas(gas_url: str, secret: str, tab: int, cmd: dict, timeout: float) -> dict:
+    chan = derive_topic(secret, "gas", 0)
+    cmd_id = uuid.uuid4().hex[:12]
+    cmd = dict(cmd)
+    cmd["id"] = cmd_id
+    cmd["ts"] = int(time.time())
+    enc_cmd = encrypt_json(secret, cmd)
+
+    try:
+        enq = gas_post_json(gas_url, {
+            "op": "cmd",
+            "chan": chan,
+            "tab": tab,
+            "id": cmd_id,
+            "enc": enc_cmd,
+        })
+        if not enq.get("ok"):
+            return {"ok": False, "error": f"GAS キュー登録エラー: {enq}"}
+    except Exception as e:
+        return {"ok": False, "error": f"GAS 送信失敗: {e}"}
+
+    deadline = time.time() + timeout
+    poll_url = f"{gas_url}?op=get_result&chan={urllib.parse.quote(chan)}&id={urllib.parse.quote(cmd_id)}"
+    while time.time() < deadline:
+        try:
+            r = gas_get_json(poll_url, timeout=15.0)
+            if r.get("ok") and r.get("ready"):
+                env = decrypt_json(secret, r.get("enc", ""))
+                return env.get("result", {"ok": True})
+        except Exception as e:
+            return {"ok": False, "error": f"GAS 結果取得失敗: {e}"}
+        time.sleep(1.0)
+
+    return {
+        "ok": False,
+        "error": f"スマホ (tab {tab}) から {timeout} 秒以内に応答がありませんでした。ハウスのブリッジ設定（GAS URL・合言葉・常駐ON）を確認してください。",
+    }
+
+
+def gas_status(gas_url: str, secret: str) -> dict:
+    chan = derive_topic(secret, "gas", 0)
+    try:
+        return gas_get_json(f"{gas_url}?op=status&chan={urllib.parse.quote(chan)}", timeout=15.0)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+# ---------------------------------------------------------------------------
+# Mode 2: Serverless ntfy.sh E2EE transport
+# ---------------------------------------------------------------------------
+def send_via_ntfy(ntfy_base: str, secret: str, tab: int, cmd: dict, timeout: float) -> dict:
+    cmd_topic = derive_topic(secret, "cmd", tab)
+    res_topic = derive_topic(secret, "res", tab)
+    cmd_id = uuid.uuid4().hex[:12]
+    cmd = dict(cmd)
+    cmd["id"] = cmd_id
+    cmd["ts"] = int(time.time())
+
+    stream_opened = threading.Event()
+    result_ready = threading.Event()
+    result_box = {"res": None, "err": None}
+
+    def listen_result():
+        url = f"{ntfy_base.rstrip('/')}/{res_topic}/json"
+        req = urllib.request.Request(url, headers={"Accept": "application/x-ndjson"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout + 5.0) as resp:
+                for raw_line in resp:
+                    if result_ready.is_set():
+                        break
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except Exception:
+                        continue
+                    ev_type = ev.get("event", "")
+                    if ev_type == "open":
+                        stream_opened.set()
+                        continue
+                    if ev_type != "message":
+                        continue
+                    try:
+                        env = decrypt_json(secret, ev.get("message", ""))
+                    except Exception:
+                        continue
+                    if env.get("id") == cmd_id:
+                        result_box["res"] = env.get("result", {"ok": True})
+                        result_ready.set()
+                        return
+        except Exception as e:
+            result_box["err"] = str(e)
+            stream_opened.set()
+            result_ready.set()
+
+    t = threading.Thread(target=listen_result, daemon=True)
+    t.start()
+    stream_opened.wait(timeout=5.0)
+
+    enc_cmd = encrypt_json(secret, cmd).encode("utf-8")
+    pub_req = urllib.request.Request(
+        f"{ntfy_base.rstrip('/')}/{cmd_topic}",
+        data=enc_cmd,
+        headers={"Content-Type": "text/plain; charset=utf-8", "X-Cache": "yes"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(pub_req, timeout=15.0) as pub_resp:
+            if pub_resp.status < 200 or pub_resp.status >= 300:
+                return {"ok": False, "error": f"ntfy 送信エラー (HTTP {pub_resp.status})"}
+    except Exception as e:
+        return {"ok": False, "error": f"ntfy 送信失敗: {e}"}
+
+    if result_ready.wait(timeout=timeout) and result_box["res"] is not None:
+        return result_box["res"]
+    if result_box["err"]:
+        return {"ok": False, "error": f"ntfy 受信エラー: {result_box['err']}"}
+    return {"ok": False, "error": f"スマホ (tab {tab}) から {timeout} 秒以内に応答がありませんでした。"}
+
+
+# ---------------------------------------------------------------------------
+# Mode 3: Custom HTTPS Relay transport (relay_server.py)
+# ---------------------------------------------------------------------------
+def api_request_custom(base_url: str, path: str, token: str, payload=None, timeout: float = 35.0) -> dict:
+    url = base_url.rstrip("/") + path
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    data = None
+    method = "GET"
+    if payload is not None:
+        method = "POST"
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "httpStatus": e.code, "error": e.read().decode("utf-8", errors="replace")}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+def main():
+    p = argparse.ArgumentParser(description="Control house Android In-App Browser from Muse VM")
+    p.add_argument("--relay", "--gas-url", dest="relay", default="",
+                   help="Google Apps Script URL (https://script.google.com/...) or custom relay URL")
+    p.add_argument("--ntfy-base", default=os.environ.get("HOUSE_NTFY_BASE", DEFAULT_NTFY_BASE))
+    p.add_argument("--secret", "--token", dest="secret", default="")
+    p.add_argument("--tab", type=int, default=1, choices=[1, 2, 3])
+    p.add_argument("--timeout", type=float, default=30.0)
+    p.add_argument("--force-gas", action="store_true", help=argparse.SUPPRESS)
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="Save GAS URL and generate (or keep) shared secret")
+    p_init.add_argument("--gas-url", dest="init_gas_url", default="", help="Deployed Google Apps Script Web App URL")
+    p_init.add_argument("--force", action="store_true", help="Regenerate a new secret")
+
+    sub.add_parser("ping", help="Ping the target tab's In-App Browser")
+    sub.add_parser("status", help="Check online status of tabs 1..3")
+
+    p_open = sub.add_parser("open", help="Open an http(s) URL in the phone's In-App Browser")
+    p_open.add_argument("url")
+    p_open.add_argument("--wait", type=int, default=2500)
+
+    p_read = sub.add_parser("read", help="Read page text and indexed interactive elements")
+    p_read.add_argument("--max-chars", type=int, default=8000)
+
+    p_click = sub.add_parser("click", help="Click interactive element by index from `read`")
+    p_click.add_argument("index", type=int)
+    p_click.add_argument("--confirm", action="store_true")
+    p_click.add_argument("--wait", type=int, default=1000)
+
+    p_csel = sub.add_parser("click-selector", help="Click element by CSS selector")
+    p_csel.add_argument("selector")
+    p_csel.add_argument("--confirm", action="store_true")
+    p_csel.add_argument("--wait", type=int, default=1000)
+
+    p_type = sub.add_parser("type", help="Type text into element by index from `read`")
+    p_type.add_argument("index", type=int)
+    p_type.add_argument("text")
+    p_type.add_argument("--submit", action="store_true")
+    p_type.add_argument("--confirm", action="store_true")
+
+    p_scroll = sub.add_parser("scroll", help="Scroll vertically by dy pixels")
+    p_scroll.add_argument("dy", type=int, nargs="?", default=600)
+
+    sub.add_parser("back")
+    sub.add_parser("forward")
+    sub.add_parser("reload")
+
+    p_wait = sub.add_parser("wait")
+    p_wait.add_argument("ms", type=int, default=2000, nargs="?")
+
+    p_eval = sub.add_parser("eval", help="Evaluate JS (requires opt-in in house settings)")
+    p_eval.add_argument("js")
+
+    args = p.parse_args()
+    saved = load_saved_config()
+
+    if args.cmd == "init":
+        sec = saved.get("secret", "")
+        if args.force or not sec:
+            sec = "house-" + secrets.token_urlsafe(18)
+        relay_url = (args.init_gas_url or args.relay or saved.get("relayUrl", "")).strip().rstrip("/")
+        cfg = {"secret": sec, "relayUrl": relay_url}
+        save_config(cfg)
+        print(json.dumps({
+            "ok": True,
+            "mode": "google-apps-script-e2ee" if is_gas_url(relay_url) else ("custom-relay" if relay_url else "ntfy-e2ee"),
+            "relayUrl": relay_url,
+            "secret": sec,
+            "configFile": config_path(),
+            "nextStep": "スマホの「ハウス」右下 ⋮ → 自動操作ブリッジ設定で、合言葉と中継 URL を入力して ON にしてください。"
+        }, ensure_ascii=False, indent=2))
+        return
+
+    secret = (args.secret or os.environ.get("HOUSE_BRIDGE_SECRET", "") or os.environ.get("HOUSE_BRIDGE_TOKEN", "") or saved.get("secret", "")).strip()
+    if not secret:
+        sys.stderr.write("Error: 合言葉が未設定です。まず `python3 house_browser.py init --gas-url <GAS_URL>` を実行してください。\n")
+        sys.exit(2)
+
+    relay_url = (args.relay or os.environ.get("HOUSE_RELAY_URL", "") or saved.get("relayUrl", "")).strip().rstrip("/")
+
+    use_gas = args.force_gas or is_gas_url(relay_url)
+    use_custom = bool(relay_url and not use_gas and relay_url != DEFAULT_NTFY_BASE)
+
+    if args.cmd == "status":
+        if use_gas:
+            res = gas_status(relay_url, secret)
+        elif use_custom:
+            res = api_request_custom(relay_url, "/status", secret)
+        else:
+            res = send_via_ntfy(args.ntfy_base, secret, args.tab, {"action": "ping"}, timeout=args.timeout)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res.get("ok", False):
+            sys.exit(1)
+        return
+
+    cmd_obj = {}
+    if args.cmd == "ping":
+        cmd_obj["action"] = "ping"
+    elif args.cmd == "open":
+        cmd_obj.update({"action": "open", "url": args.url, "waitMs": args.wait})
+    elif args.cmd == "read":
+        cmd_obj.update({"action": "read", "maxChars": args.max_chars})
+    elif args.cmd == "click":
+        cmd_obj.update({"action": "click_index", "index": args.index, "confirm": args.confirm, "waitMs": args.wait})
+    elif args.cmd == "click-selector":
+        cmd_obj.update({"action": "click_selector", "selector": args.selector, "confirm": args.confirm, "waitMs": args.wait})
+    elif args.cmd == "type":
+        cmd_obj.update({"action": "type_index", "index": args.index, "text": args.text, "submit": args.submit, "confirm": args.confirm})
+    elif args.cmd == "scroll":
+        cmd_obj.update({"action": "scroll", "dy": args.dy})
+    elif args.cmd in ("back", "forward", "reload"):
+        cmd_obj["action"] = args.cmd
+    elif args.cmd == "wait":
+        cmd_obj.update({"action": "wait", "ms": args.ms})
+    elif args.cmd == "eval":
+        cmd_obj.update({"action": "eval", "js": args.js})
+
+    if use_gas:
+        res = send_via_gas(relay_url, secret, args.tab, cmd_obj, timeout=args.timeout)
+    elif use_custom:
+        payload = dict(cmd_obj)
+        payload["tab"] = args.tab
+        payload["timeout"] = args.timeout
+        res = api_request_custom(relay_url, "/cmd", secret, payload=payload, timeout=args.timeout + 10.0)
+    else:
+        res = send_via_ntfy(args.ntfy_base, secret, args.tab, cmd_obj, timeout=args.timeout)
+
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    if not res.get("ok", False):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,548 @@
+package jp.kinako.house;
+
+import android.content.Context;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Outbound HTTPS automation bridge client running inside BaseKeepAliveService.
+ *
+ * Automatically chooses transport based on BridgeConfig:
+ *  1) Google Apps Script E2EE mode (relayUrl = https://script.google.com/...):
+ *     Adaptive polling (1.5s active / 5s idle), explicit 302 redirect handling,
+ *     ChaCha20+HMAC-SHA256+GZIP E2EE, works through Muse VM's egress proxy!
+ *  2) Serverless ntfy.sh E2EE mode (relayUrl empty)
+ *  3) Custom HTTPS relay mode (relay_server.py)
+ */
+public final class BrowserBridgeClient {
+
+    private static final int NTFY_MAX_BODY_BYTES = 3900;
+    private static final long GAS_ACTIVE_INTERVAL_MS = 1500L;
+    private static final long GAS_IDLE_INTERVAL_MS = 5000L;
+    private static final long GAS_ACTIVE_WINDOW_MS = 60_000L;
+
+    private final Context appContext;
+    private final int tabIndex;
+    private volatile boolean running;
+    private volatile String statusMessage = "停止中";
+    private Thread workerThread;
+    private volatile HttpURLConnection activeConn;
+
+    public BrowserBridgeClient(Context context, int tabIndex) {
+        this.appContext = context.getApplicationContext();
+        this.tabIndex = tabIndex;
+    }
+
+    public String getStatusMessage() {
+        return statusMessage;
+    }
+
+    public synchronized void startOrReload() {
+        stop();
+        final BridgeConfig cfg = BridgeConfig.load(appContext, tabIndex);
+        if (!cfg.isReady()) {
+            statusMessage = cfg.enabled ? "設定不足（合言葉と中継 URL を確認してください）" : "OFF";
+            return;
+        }
+        running = true;
+        if (cfg.isGasMode()) {
+            statusMessage = "Apps Script へ接続中...";
+        } else if (cfg.isNtfyMode()) {
+            statusMessage = "ntfy.sh へ接続中...";
+        } else {
+            statusMessage = "中継サーバーへ接続中...";
+        }
+        workerThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                if (cfg.isGasMode()) {
+                    gasPollLoop(cfg);
+                } else if (cfg.isNtfyMode()) {
+                    ntfyStreamLoop(cfg);
+                } else {
+                    customRelayPollLoop(cfg);
+                }
+            }
+        }, "house-bridge-tab" + tabIndex);
+        workerThread.setDaemon(true);
+        workerThread.start();
+    }
+
+    public synchronized void stop() {
+        running = false;
+        HttpURLConnection c = activeConn;
+        if (c != null) {
+            try {
+                c.disconnect();
+            } catch (Exception ignored) {
+            }
+            activeConn = null;
+        }
+        if (workerThread != null) {
+            workerThread.interrupt();
+            workerThread = null;
+        }
+        statusMessage = "停止中";
+    }
+
+    // ------------------------------------------------------------------
+    // Mode 1: Google Apps Script (script.google.com) E2EE adaptive polling
+    // ------------------------------------------------------------------
+    private void gasPollLoop(BridgeConfig cfg) {
+        String chan;
+        try {
+            chan = BridgeCrypto.deriveTopic(cfg.token, "gas", 0);
+        } catch (Exception e) {
+            statusMessage = "暗号初期化エラー: " + e.getMessage();
+            return;
+        }
+
+        long backoffMs = 2000L;
+        long lastActivityAt = 0L;
+
+        while (running && !Thread.currentThread().isInterrupted()) {
+            try {
+                String pollUrl = cfg.relayUrl + "?op=poll&chan=" + chan + "&tab=" + tabIndex;
+                String respText = httpGetFollowingRedirects(pollUrl, 15_000, 20_000);
+                JSONObject resp = new JSONObject(respText);
+                if (!resp.optBoolean("ok", false)) {
+                    statusMessage = "GAS エラー: " + resp.optString("error", "unknown");
+                    sleepInterruptible(backoffMs);
+                    backoffMs = Math.min(15_000L, backoffMs * 2L);
+                    continue;
+                }
+                backoffMs = 2000L;
+                if (resp.optBoolean("hasCommand", false)) {
+                    lastActivityAt = System.currentTimeMillis();
+                    String enc = resp.optString("enc", "");
+                    String cmdId = resp.optString("id", "");
+                    handleGasCommand(cfg, chan, cmdId, enc);
+                    // Immediately check if another command is queued
+                    continue;
+                } else {
+                    if (!statusMessage.startsWith("待機中（最終実行:")) {
+                        statusMessage = "待機中（Apps Script 接続OK）";
+                    }
+                }
+                long interval = (System.currentTimeMillis() - lastActivityAt) < GAS_ACTIVE_WINDOW_MS
+                        ? GAS_ACTIVE_INTERVAL_MS
+                        : GAS_IDLE_INTERVAL_MS;
+                sleepInterruptible(interval);
+            } catch (Exception e) {
+                if (!running) break;
+                statusMessage = "GAS 再接続待機中 (" + e.getClass().getSimpleName() + ")";
+                sleepInterruptible(backoffMs);
+                backoffMs = Math.min(15_000L, backoffMs * 2L);
+            }
+        }
+    }
+
+    private void handleGasCommand(BridgeConfig cfg, String chan, String fallbackId, String encPayload) {
+        try {
+            String jsonStr = BridgeCrypto.decryptJson(cfg.token, encPayload);
+            JSONObject cmd = new JSONObject(jsonStr);
+            long ts = cmd.optLong("ts", 0L);
+            long now = System.currentTimeMillis() / 1000L;
+            if (ts > 0 && Math.abs(now - ts) > 300L) {
+                return;
+            }
+            String cmdId = cmd.optString("id", fallbackId);
+            String action = cmd.optString("action", "");
+            statusMessage = "実行中: " + action;
+
+            TabWebViewHolder holder = TabWebViewHolder.getOrCreate(appContext, tabIndex);
+            JSONObject result = BrowserAutomationEngine.execute(holder, cfg, cmd);
+
+            JSONObject envelope = new JSONObject();
+            envelope.put("id", cmdId);
+            envelope.put("tab", tabIndex);
+            envelope.put("ts", System.currentTimeMillis() / 1000L);
+            envelope.put("result", result);
+            String encResult = BridgeCrypto.encryptJson(cfg.token, envelope.toString());
+
+            JSONObject postBody = new JSONObject();
+            postBody.put("op", "result");
+            postBody.put("chan", chan);
+            postBody.put("tab", tabIndex);
+            postBody.put("id", cmdId);
+            postBody.put("enc", encResult);
+
+            String postErr = postGasJsonWithRetry(cfg.relayUrl, postBody.toString());
+            if (postErr == null) {
+                statusMessage = "待機中（最終実行: " + action + "）";
+            } else {
+                statusMessage = "GAS 結果送信失敗: " + postErr;
+            }
+        } catch (Exception e) {
+            statusMessage = "コマンド処理エラー: " + e.getClass().getSimpleName();
+        }
+    }
+
+    private String postGasJsonWithRetry(String urlStr, String jsonBody) {
+        byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
+        String lastErr = "unknown";
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            try {
+                String respText = httpPostGasFollowingRedirects(urlStr, bytes);
+                JSONObject resp = new JSONObject(respText);
+                if (resp.optBoolean("ok", false)) {
+                    return null;
+                }
+                lastErr = resp.optString("error", "GAS ok=false");
+            } catch (Exception e) {
+                lastErr = e.getClass().getSimpleName();
+            }
+            sleepInterruptible(1000L * attempt);
+        }
+        return lastErr;
+    }
+
+    /**
+     * Explicit redirect follower for GET (handles Google Apps Script's 302 -> script.googleusercontent.com).
+     */
+    private String httpGetFollowingRedirects(String urlStr, int connectMs, int readMs) throws Exception {
+        String current = urlStr;
+        for (int hops = 0; hops < 5; hops++) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(current).openConnection();
+                activeConn = conn;
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(connectMs);
+                conn.setReadTimeout(readMs);
+                conn.setRequestProperty("Accept", "application/json");
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.isEmpty()) {
+                        throw new Exception("Redirect without Location");
+                    }
+                    current = loc;
+                    continue;
+                }
+                if (code < 200 || code >= 300) {
+                    throw new Exception("HTTP " + code);
+                }
+                return readAll(conn.getInputStream());
+            } finally {
+                if (conn != null) conn.disconnect();
+                activeConn = null;
+            }
+        }
+        throw new Exception("Too many redirects");
+    }
+
+    /**
+     * GAS executes doPost() and responds with 302 -> script.googleusercontent.com (which expects GET).
+     */
+    private String httpPostGasFollowingRedirects(String urlStr, byte[] bodyBytes) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            activeConn = conn;
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(15_000);
+            conn.setReadTimeout(20_000);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setFixedLengthStreamingMode(bodyBytes.length);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bodyBytes);
+            }
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                activeConn = null;
+                if (loc == null || loc.isEmpty()) {
+                    return "{\"ok\":true}";
+                }
+                return httpGetFollowingRedirects(loc, 15_000, 20_000);
+            }
+            if (code < 200 || code >= 300) {
+                throw new Exception("HTTP " + code);
+            }
+            return readAll(conn.getInputStream());
+        } finally {
+            if (conn != null) conn.disconnect();
+            activeConn = null;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Mode 2: Serverless ntfy.sh E2EE NDJSON streaming
+    // ------------------------------------------------------------------
+    private void ntfyStreamLoop(BridgeConfig cfg) {
+        long backoffMs = 2000L;
+        String lastMsgId = null;
+        String cmdTopic;
+        String resTopic;
+        try {
+            cmdTopic = BridgeCrypto.deriveTopic(cfg.token, "cmd", tabIndex);
+            resTopic = BridgeCrypto.deriveTopic(cfg.token, "res", tabIndex);
+        } catch (Exception e) {
+            statusMessage = "暗号初期化エラー: " + e.getMessage();
+            return;
+        }
+
+        while (running && !Thread.currentThread().isInterrupted()) {
+            HttpURLConnection conn = null;
+            try {
+                String streamUrl = BridgeConfig.DEFAULT_NTFY_BASE + "/" + cmdTopic + "/json"
+                        + (lastMsgId != null ? ("?since=" + lastMsgId) : "");
+                conn = (HttpURLConnection) new URL(streamUrl).openConnection();
+                activeConn = conn;
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(15_000);
+                conn.setReadTimeout(75_000);
+                conn.setRequestProperty("Accept", "application/x-ndjson");
+
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    statusMessage = "ntfy 接続エラー (" + code + ")";
+                } else {
+                    backoffMs = 2000L;
+                    try (BufferedReader br = new BufferedReader(
+                            new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while (running && (line = br.readLine()) != null) {
+                            if (line.trim().isEmpty()) continue;
+                            JSONObject ev = new JSONObject(line);
+                            String type = ev.optString("event", "");
+                            if ("open".equals(type) || "keepalive".equals(type)) {
+                                if (!statusMessage.startsWith("実行中")) {
+                                    statusMessage = "待機中（ntfy 接続OK）";
+                                }
+                                continue;
+                            }
+                            if (!"message".equals(type)) continue;
+                            String msgId = ev.optString("id", "");
+                            if (!msgId.isEmpty()) lastMsgId = msgId;
+                            handleNtfyCommand(cfg, resTopic, ev.optString("message", ""));
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                if (!running) break;
+                statusMessage = "ntfy 再接続待機中 (" + e.getClass().getSimpleName() + ")";
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Exception ignored) {}
+                }
+                activeConn = null;
+            }
+            if (!running) break;
+            sleepInterruptible(backoffMs);
+            backoffMs = Math.min(15_000L, backoffMs * 2L);
+        }
+    }
+
+    private void handleNtfyCommand(BridgeConfig cfg, String resTopic, String encPayload) {
+        try {
+            String jsonStr = BridgeCrypto.decryptJson(cfg.token, encPayload);
+            JSONObject cmd = new JSONObject(jsonStr);
+            long ts = cmd.optLong("ts", 0L);
+            long now = System.currentTimeMillis() / 1000L;
+            if (ts > 0 && Math.abs(now - ts) > 180L) return;
+
+            String cmdId = cmd.optString("id", "");
+            String action = cmd.optString("action", "");
+            statusMessage = "実行中: " + action;
+
+            TabWebViewHolder holder = TabWebViewHolder.getOrCreate(appContext, tabIndex);
+            JSONObject result = BrowserAutomationEngine.execute(holder, cfg, cmd);
+
+            String encryptedResult = encryptResultFittingNtfy(cfg.token, cmdId, result);
+            boolean sent = publishNtfyWithRetry(resTopic, encryptedResult);
+            statusMessage = sent
+                    ? ("待機中（最終実行: " + action + "）")
+                    : ("結果送信失敗（ntfy）: " + action);
+        } catch (Exception e) {
+            statusMessage = "コマンド処理エラー: " + e.getClass().getSimpleName();
+        }
+    }
+
+    private String encryptResultFittingNtfy(String secret, String cmdId, JSONObject result)
+            throws Exception {
+        JSONObject envelope = new JSONObject();
+        envelope.put("id", cmdId);
+        envelope.put("tab", tabIndex);
+        envelope.put("ts", System.currentTimeMillis() / 1000L);
+        envelope.put("result", result);
+
+        String enc = BridgeCrypto.encryptJson(secret, envelope.toString());
+        if (enc.length() <= NTFY_MAX_BODY_BYTES) return enc;
+        int[] charLimits = new int[]{3500, 1800, 800, 300};
+        for (int limit : charLimits) {
+            if (result.has("text")) {
+                String t = result.optString("text", "");
+                if (t.length() > limit) {
+                    result.put("text", t.substring(0, limit) + "\n...(省略)");
+                }
+            }
+            if (limit <= 800 && result.has("elements")) {
+                JSONArray els = result.optJSONArray("elements");
+                if (els != null && els.length() > 25) {
+                    JSONArray trimmed = new JSONArray();
+                    for (int i = 0; i < 25; i++) trimmed.put(els.get(i));
+                    result.put("elements", trimmed);
+                }
+            }
+            enc = BridgeCrypto.encryptJson(secret, envelope.toString());
+            if (enc.length() <= NTFY_MAX_BODY_BYTES) return enc;
+        }
+        return enc;
+    }
+
+    private boolean publishNtfyWithRetry(String resTopic, String bodyText) {
+        byte[] bytes = bodyText.getBytes(StandardCharsets.UTF_8);
+        String url = BridgeConfig.DEFAULT_NTFY_BASE + "/" + resTopic;
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(10_000);
+                conn.setReadTimeout(15_000);
+                conn.setRequestProperty("Content-Type", "text/plain; charset=utf-8");
+                conn.setRequestProperty("X-Cache", "yes");
+                conn.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                }
+                int code = conn.getResponseCode();
+                if (code >= 200 && code < 300) return true;
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+            sleepInterruptible(1000L * attempt);
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------
+    // Mode 3: Custom HTTPS Relay (relay_server.py)
+    // ------------------------------------------------------------------
+    private void customRelayPollLoop(BridgeConfig cfg) {
+        long backoffMs = 2000L;
+        while (running && !Thread.currentThread().isInterrupted()) {
+            try {
+                String pollUrl = cfg.relayUrl + "/poll?tab=" + tabIndex + "&timeout=25";
+                HttpURLConnection conn = (HttpURLConnection) new URL(pollUrl).openConnection();
+                activeConn = conn;
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(10_000);
+                conn.setReadTimeout(35_000);
+                conn.setRequestProperty("Authorization", "Bearer " + cfg.token);
+                conn.setRequestProperty("Accept", "application/json");
+
+                int code = conn.getResponseCode();
+                if (code == 204) {
+                    statusMessage = "待機中（接続OK）";
+                    backoffMs = 2000L;
+                    conn.disconnect();
+                    activeConn = null;
+                    continue;
+                }
+                if (code == 200) {
+                    String body = readAll(conn.getInputStream());
+                    conn.disconnect();
+                    activeConn = null;
+                    backoffMs = 2000L;
+
+                    JSONObject cmd = new JSONObject(body);
+                    String cmdId = cmd.optString("id", "");
+                    String action = cmd.optString("action", "");
+                    statusMessage = "実行中: " + action;
+
+                    TabWebViewHolder holder = TabWebViewHolder.getOrCreate(appContext, tabIndex);
+                    JSONObject result = BrowserAutomationEngine.execute(holder, cfg, cmd);
+                    String postErr = postCustomResultWithRetry(cfg, cmdId, result);
+                    statusMessage = postErr == null
+                            ? ("待機中（最終実行: " + action + "）")
+                            : ("結果送信失敗: " + postErr);
+                    continue;
+                }
+                statusMessage = (code == 401 || code == 403)
+                        ? ("認証エラー (" + code + ")")
+                        : ("中継サーバー応答エラー (" + code + ")");
+                conn.disconnect();
+                activeConn = null;
+            } catch (Exception e) {
+                if (!running) break;
+                statusMessage = "再接続待機中 (" + e.getClass().getSimpleName() + ")";
+            } finally {
+                activeConn = null;
+            }
+            sleepInterruptible(backoffMs);
+            backoffMs = Math.min(15_000L, backoffMs * 2L);
+        }
+    }
+
+    private String postCustomResultWithRetry(BridgeConfig cfg, String cmdId, JSONObject result) {
+        String lastErr = "unknown";
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            HttpURLConnection conn = null;
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("id", cmdId);
+                payload.put("tab", tabIndex);
+                payload.put("result", result);
+                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+
+                conn = (HttpURLConnection) new URL(cfg.relayUrl + "/result").openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(10_000);
+                conn.setReadTimeout(15_000);
+                conn.setRequestProperty("Authorization", "Bearer " + cfg.token);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                conn.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                }
+                int code = conn.getResponseCode();
+                if (code >= 200 && code < 300) return null;
+                lastErr = "HTTP " + code;
+            } catch (Exception e) {
+                lastErr = e.getClass().getSimpleName();
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+            sleepInterruptible(1000L * attempt);
+        }
+        return lastErr;
+    }
+
+    private void sleepInterruptible(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static String readAll(InputStream is) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                sb.append(line);
+            }
+        }
+        return sb.toString();
+    }
+}
