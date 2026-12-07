@@ -1,5 +1,5 @@
 /**
- * ハウス (House) v2.4.1 専用 Google Apps Script リレー（サーバー契約不要・無料）
+ * パーク v2.4.2 専用 Google Apps Script リレー（サーバー契約不要・無料）
  *
  * セットアップ手順（初回のみ・約2分）:
  * 1. https://script.google.com/ を開き「新しいプロジェクト」を作成
@@ -8,7 +8,7 @@
  *    - 次のユーザーとして実行: 自分
  *    - アクセスできるユーザー: 全員
  * 4.「デプロイ」を押し、表示されたウェブアプリ URL (https://script.google.com/macros/s/.../exec) をコピー
- * 5. その URL と「合言葉」をスマホの「ハウス」と Muse に設定すれば完了です
+ * 5. その URL と「合言葉」をスマホの「パーク」と Muse に設定すれば完了です
  *
  * ※ 通信の中身はすべて ChaCha20 + HMAC-SHA256 でエンドツーエンド暗号化されるため、
  *    このスクリプト側には暗号文しか通りません。
@@ -23,7 +23,7 @@ function doGet(e) {
     var chan = sanitizeKey(p.chan);
 
     if (op === "health") {
-      return jsonOut({ ok: true, service: "house-gas-relay", version: "2.4.1" });
+      return jsonOut({ ok: true, service: "house-gas-relay", version: "2.4.2" });
     }
     if (!chan) {
       return jsonOut({ ok: false, error: "missing chan" });

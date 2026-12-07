@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the ハウス (v2.0) APK without Gradle.
+# Build the パーク APK without Gradle.
 # Expects: JDK 17 (JAVA_HOME or ~/workspace/tools/jdk/*) and an Android SDK
 # with platform android-34 + build-tools 34.0.0 (ANDROID_SDK_ROOT or
 # ~/workspace/tools/android-sdk). See ../BUILD_WITH_MUSE.md for setup.

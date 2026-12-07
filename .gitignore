@@ -1,0 +1,3 @@
+app/out/
+app/personal.keystore
+*.keystore

@@ -1,12 +1,12 @@
-# Muse へそのまま渡す説明文・指示書（ハウス v2.4.1 Google Apps Script サーバー不要版）
+# Muse へそのまま渡す説明文・指示書（パーク v2.4.2 Google Apps Script サーバー不要版）
 
 以下をそのまま自分の Muse に渡して使ってください。
 
 ---
 
-## このキット（ハウス v2.4.1）の仕組み
+## このキット（パーク v2.4.2）の仕組み
 
-- **サーバー契約不要・新規登録不要・無料・固定 URL** で、あなたの VM（Muse Secure VM）とユーザーのスマホ上の「ハウス」をつなぐ自動操作キットです。
+- **サーバー契約不要・新規登録不要・無料・固定 URL** で、あなたの VM（Muse Secure VM）とユーザーのスマホ上の「パーク」をつなぐ自動操作キットです。
 - 中継には、ユーザー自身の Google アカウントで作った **Google Apps Script（`https://script.google.com/macros/s/.../exec`）** を使います。
 - **Muse VM の egress プロキシをそのまま通過します**（`script.google.com` への通常 HTTPS 通信のみ）。`cloudflared`・Tailscale・SSH トンネル・`relay_server.py` の常駐はすべて不要です。
 - 通信の中身はすべて **ChaCha20 + HMAC-SHA256 + GZIP でエンドツーエンド暗号化（E2EE）** されるため、Apps Script 側には暗号文しか通りません。
@@ -14,7 +14,7 @@
 ## 初回セットアップ手順
 
 ### ステップ1：APK をビルドしてユーザーに渡す（Muse が実行）
-- 既存の `kinakopdf/house` の `app/res/`（アイコン）を残したまま、このキットの `app/` を上書きして `./app/build.sh` を実行し、`app/out/house.apk`（versionName 2.4.1）をユーザーに渡してインストールしてもらってください。
+- 既存の `kinakopdf/house` の `app/res/`（アイコン）を残したまま、このキットの `app/` を上書きして `./app/build.sh` を実行し、`app/out/house.apk`（versionName 2.4.2）をユーザーに渡してインストールしてもらってください。
 
 ### ステップ2：ユーザーに Google Apps Script をデプロイしてもらう（初回のみ約2分）
 - 同梱の `gas/Code.gs` をユーザーに渡し、次の手順でウェブアプリ URL を発行してもらってください：
@@ -30,7 +30,7 @@
 # ユーザーから受け取った GAS URL を登録し、合言葉を発行
 python3 bridge/house_browser.py init --gas-url "https://script.google.com/macros/s/.../exec"
 ```
-- 出力された `secret`（`house-...`）をユーザーに伝え、スマホの「ハウス」で以下を設定してもらいます：
+- 出力された `secret`（`house-...`）をユーザーに伝え、スマホの「パーク」で以下を設定してもらいます：
   - 右下 `⋮` →「自動操作ブリッジ設定」
   - 「自動操作ブリッジを有効化」を ON
   - 「合言葉 / トークン」に `secret`、「中継 URL」に GAS の URL を貼り付けて保存

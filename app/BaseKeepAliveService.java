@@ -155,7 +155,7 @@ public abstract class BaseKeepAliveService extends Service {
         PendingIntent openPending = PendingIntent.getActivity(this, 200 + tabIndex(), openIntent, piFlags);
 
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("ハウス (" + tabName + ") 常駐を自動停止しました")
+                .setContentTitle("パーク (" + tabName + ") 常駐を自動停止しました")
                 .setContentText("OSの連続実行上限に達しました。再開するにはアプリを開いてください")
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setAutoCancel(true)
@@ -227,7 +227,7 @@ public abstract class BaseKeepAliveService extends Service {
                 : "画面オフでもアプリ内ブラウザ・Muse の動作を維持しています";
 
         return new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("ハウス (" + tabName + ") 常駐中")
+                .setContentTitle("パーク (" + tabName + ") 常駐中")
                 .setContentText(contentText)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setOngoing(true)

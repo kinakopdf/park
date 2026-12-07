@@ -210,7 +210,7 @@ def send_via_gas(gas_url: str, secret: str, tab: int, cmd: dict, timeout: float)
 
     return {
         "ok": False,
-        "error": f"スマホ (tab {tab}) から {timeout} 秒以内に応答がありませんでした。ハウスのブリッジ設定（GAS URL・合言葉・常駐ON）を確認してください。",
+        "error": f"スマホ (tab {tab}) から {timeout} 秒以内に応答がありませんでした。パークのブリッジ設定（GAS URL・合言葉・常駐ON）を確認してください。",
     }
 
 
@@ -401,7 +401,7 @@ def main():
             "relayUrl": relay_url,
             "secret": sec,
             "configFile": config_path(),
-            "nextStep": "スマホの「ハウス」右下 ⋮ → 自動操作ブリッジ設定で、合言葉と中継 URL を入力して ON にしてください。"
+            "nextStep": "スマホの「パーク」右下 ⋮ → 自動操作ブリッジ設定で、合言葉と中継 URL を入力して ON にしてください。"
         }, ensure_ascii=False, indent=2))
         return
 

@@ -635,7 +635,7 @@ public abstract class BaseTabActivity extends Activity {
                     }
                     String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
                     req.setTitle(fileName);
-                    req.setDescription("ハウスからダウンロード中");
+                    req.setDescription("パークからダウンロード中");
                     req.setNotificationVisibility(
                             DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
                     req.setDestinationInExternalPublicDir(

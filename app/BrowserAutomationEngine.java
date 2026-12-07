@@ -238,7 +238,7 @@ public final class BrowserAutomationEngine {
 
     private static JSONObject handleEval(WebView wv, BridgeConfig cfg, JSONObject cmd) throws Exception {
         if (!cfg.allowEval) {
-            return err("eval は安全のため無効です（ハウス側のブリッジ設定で許可できます）");
+            return err("eval は安全のため無効です（パーク側のブリッジ設定で許可できます）");
         }
         String script = cmd.optString("js", "");
         if (script.trim().isEmpty()) {
