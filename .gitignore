@@ -1,3 +1,5 @@
 app/out/
 app/personal.keystore
 *.keystore
+__pycache__/
+*.pyc
