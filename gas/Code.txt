@@ -1,5 +1,5 @@
 /**
- * ハウス (House) v2.3 専用 Google Apps Script リレー（サーバー契約不要・無料）
+ * ハウス (House) v2.4.1 専用 Google Apps Script リレー（サーバー契約不要・無料）
  *
  * セットアップ手順（初回のみ・約2分）:
  * 1. https://script.google.com/ を開き「新しいプロジェクト」を作成
@@ -23,7 +23,7 @@ function doGet(e) {
     var chan = sanitizeKey(p.chan);
 
     if (op === "health") {
-      return jsonOut({ ok: true, service: "house-gas-relay", version: "2.3" });
+      return jsonOut({ ok: true, service: "house-gas-relay", version: "2.4.1" });
     }
     if (!chan) {
       return jsonOut({ ok: false, error: "missing chan" });

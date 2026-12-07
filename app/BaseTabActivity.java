@@ -893,6 +893,12 @@ public abstract class BaseTabActivity extends Activity {
                                     Toast.LENGTH_LONG).show();
                             return;
                         }
+                        if (enabled && tok.length() < 16) {
+                            Toast.makeText(BaseTabActivity.this,
+                                    "合言葉は16文字以上で入力してください（短い合言葉は推測されやすく危険です）",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
                         if (enabled && !url.isEmpty() && !url.startsWith("https://")) {
                             Toast.makeText(BaseTabActivity.this,
                                     "カスタム中継 URL は https:// で始めるか、空欄（ntfy.sh）にしてください",

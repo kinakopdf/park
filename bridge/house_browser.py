@@ -17,6 +17,7 @@ import base64
 import gzip
 import hashlib
 import hmac
+import io
 import json
 import os
 import secrets
@@ -31,6 +32,8 @@ import uuid
 
 DEFAULT_NTFY_BASE = "https://ntfy.sh"
 VERSION_BYTE = b"\x01"
+MAX_PLAIN_BYTES = 512 * 1024  # decompressed payload cap (zip-bomb / OOM guard)
+MIN_SECRET_LENGTH = 16
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +92,15 @@ def encrypt_json(secret: str, obj: dict) -> str:
     return base64.b64encode(body + tag).decode("ascii")
 
 
+def gunzip_limited(data: bytes, limit: int = MAX_PLAIN_BYTES) -> bytes:
+    """gzip-decompress with a hard output-size cap (raises if exceeded)."""
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+        out = gz.read(limit + 1)
+    if len(out) > limit:
+        raise ValueError("decompressed payload too large")
+    return out
+
+
 def decrypt_json(secret: str, b64: str) -> dict:
     raw = base64.b64decode(b64.strip())
     if len(raw) < 1 + 12 + 32:
@@ -103,7 +115,7 @@ def decrypt_json(secret: str, b64: str) -> dict:
     nonce = body[1:13]
     cipher = body[13:]
     enc_key = hashlib.sha256(f"house-v22-enc:{secret}".encode("utf-8")).digest()
-    plain = gzip.decompress(chacha20_xor(enc_key, nonce, 1, cipher))
+    plain = gunzip_limited(chacha20_xor(enc_key, nonce, 1, cipher))
     return json.loads(plain.decode("utf-8"))
 
 
@@ -369,7 +381,16 @@ def main():
 
     if args.cmd == "init":
         sec = saved.get("secret", "")
-        if args.force or not sec:
+        if args.secret:
+            # Explicitly specified secret: enforce the minimum length.
+            candidate = args.secret.strip()
+            if len(candidate) < MIN_SECRET_LENGTH:
+                sys.stderr.write(
+                    f"Error: 合言葉は{MIN_SECRET_LENGTH}文字以上で指定してください"
+                    "（短い合言葉は推測されやすく危険です）。\n")
+                sys.exit(2)
+            sec = candidate
+        elif args.force or not sec:
             sec = "house-" + secrets.token_urlsafe(18)
         relay_url = (args.init_gas_url or args.relay or saved.get("relayUrl", "")).strip().rstrip("/")
         cfg = {"secret": sec, "relayUrl": relay_url}

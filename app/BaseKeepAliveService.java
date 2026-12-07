@@ -91,6 +91,7 @@ public abstract class BaseKeepAliveService extends Service {
             if (bridgeClient != null) {
                 bridgeClient.startOrReload();
             }
+            refreshForegroundNotification();
             return START_STICKY;
         }
 
@@ -103,12 +104,7 @@ public abstract class BaseKeepAliveService extends Service {
         Notification notification = buildNotification(tabName);
         int notificationId = 2000 + tabIndex();
         try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(notificationId, notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-            } else {
-                startForeground(notificationId, notification);
-            }
+            startForegroundCompat(notificationId, notification);
         } catch (RuntimeException e) {
             stopSelfCleanly();
             return START_NOT_STICKY;
@@ -166,6 +162,36 @@ public abstract class BaseKeepAliveService extends Service {
                 .setContentIntent(openPending)
                 .build();
         nm.notify(3000 + tabIndex(), notif);
+    }
+
+    /**
+     * FOREGROUND_SERVICE_TYPE_SPECIAL_USE exists only on API 34+.
+     * On API 26-33 the typed startForeground overload must not be used with
+     * that constant, so fall back to the classic 2-arg call (the manifest's
+     * specialUse declaration is simply ignored on those versions).
+     */
+    private void startForegroundCompat(int notificationId, Notification notification) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(notificationId, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(notificationId, notification);
+        }
+    }
+
+    /**
+     * After a bridge-config reload, rebuild the foreground notification so its
+     * text reflects the latest config (e.g. bridge ready vs. not configured).
+     * Only done while this service is actually running in the foreground.
+     */
+    private void refreshForegroundNotification() {
+        if (currentTabName == null) {
+            return;
+        }
+        try {
+            startForegroundCompat(2000 + tabIndex(), buildNotification(currentTabName));
+        } catch (RuntimeException ignored) {
+        }
     }
 
     private void createNotificationChannel() {

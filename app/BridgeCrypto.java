@@ -25,6 +25,9 @@ public final class BridgeCrypto {
     private static final byte VERSION = 1;
     private static final SecureRandom RNG = new SecureRandom();
 
+    /** Hard cap on decompressed payload size (zip-bomb / OOM guard). */
+    private static final int MAX_GUNZIP_BYTES = 512 * 1024;
+
     private BridgeCrypto() {}
 
     public static String deriveTopic(String secret, String direction, int tabIndex) throws Exception {
@@ -114,6 +117,9 @@ public final class BridgeCrypto {
             byte[] buf = new byte[2048];
             int n;
             while ((n = gis.read(buf)) != -1) {
+                if (bos.size() + n > MAX_GUNZIP_BYTES) {
+                    throw new IllegalArgumentException("decompressed payload too large");
+                }
                 bos.write(buf, 0, n);
             }
         }

@@ -26,12 +26,19 @@ import java.nio.charset.StandardCharsets;
 public final class BrowserBridgeClient {
 
     private static final int NTFY_MAX_BODY_BYTES = 3900;
+    private static final int GAS_MAX_RESULT_CHARS = 95_000;
+    private static final int MAX_PROCESSED_CMD_IDS = 100;
     private static final long GAS_ACTIVE_INTERVAL_MS = 1500L;
     private static final long GAS_IDLE_INTERVAL_MS = 5000L;
     private static final long GAS_ACTIVE_WINDOW_MS = 60_000L;
 
     private final Context appContext;
     private final int tabIndex;
+
+    /** Recently processed GAS command IDs (insertion-ordered) for replay/dup protection. */
+    private final java.util.LinkedHashSet<String> processedGasCmdIds =
+            new java.util.LinkedHashSet<>();
+
     private volatile boolean running;
     private volatile String statusMessage = "停止中";
     private Thread workerThread;
@@ -112,7 +119,7 @@ public final class BrowserBridgeClient {
         while (running && !Thread.currentThread().isInterrupted()) {
             try {
                 String pollUrl = cfg.relayUrl + "?op=poll&chan=" + chan + "&tab=" + tabIndex;
-                String respText = httpGetFollowingRedirects(pollUrl, 15_000, 20_000);
+                String respText = httpGetFollowingRedirects(pollUrl, 15_000, 20_000, true);
                 JSONObject resp = new JSONObject(respText);
                 if (!resp.optBoolean("ok", false)) {
                     statusMessage = "GAS エラー: " + resp.optString("error", "unknown");
@@ -156,6 +163,20 @@ public final class BrowserBridgeClient {
                 return;
             }
             String cmdId = cmd.optString("id", fallbackId);
+            if (!cmdId.isEmpty()) {
+                synchronized (processedGasCmdIds) {
+                    if (processedGasCmdIds.contains(cmdId)) {
+                        // Duplicate delivery of an already-processed command: ignore.
+                        return;
+                    }
+                    processedGasCmdIds.add(cmdId);
+                    while (processedGasCmdIds.size() > MAX_PROCESSED_CMD_IDS) {
+                        java.util.Iterator<String> it = processedGasCmdIds.iterator();
+                        it.next();
+                        it.remove();
+                    }
+                }
+            }
             String action = cmd.optString("action", "");
             statusMessage = "実行中: " + action;
 
@@ -167,7 +188,7 @@ public final class BrowserBridgeClient {
             envelope.put("tab", tabIndex);
             envelope.put("ts", System.currentTimeMillis() / 1000L);
             envelope.put("result", result);
-            String encResult = BridgeCrypto.encryptJson(cfg.token, envelope.toString());
+            String encResult = encryptResultFittingGas(cfg.token, envelope, result);
 
             JSONObject postBody = new JSONObject();
             postBody.put("op", "result");
@@ -185,6 +206,38 @@ public final class BrowserBridgeClient {
         } catch (Exception e) {
             statusMessage = "コマンド処理エラー: " + e.getClass().getSimpleName();
         }
+    }
+
+    /**
+     * GAS CacheService values are limited to ~100KB, so trim the result's
+     * text/elements step by step until the encrypted payload fits ~95KB
+     * (same strategy as encryptResultFittingNtfy, with a GAS-sized budget).
+     */
+    private String encryptResultFittingGas(String secret, JSONObject envelope, JSONObject result)
+            throws Exception {
+        String enc = BridgeCrypto.encryptJson(secret, envelope.toString());
+        if (enc.length() <= GAS_MAX_RESULT_CHARS) return enc;
+        int[] charLimits = new int[]{60000, 30000, 12000, 4000, 1000, 300};
+        for (int limit : charLimits) {
+            if (result.has("text")) {
+                String t = result.optString("text", "");
+                if (t.length() > limit) {
+                    result.put("text", t.substring(0, limit) + "\n...(省略)");
+                }
+            }
+            if (limit <= 12000 && result.has("elements")) {
+                JSONArray els = result.optJSONArray("elements");
+                int keep = limit <= 4000 ? 25 : 50;
+                if (els != null && els.length() > keep) {
+                    JSONArray trimmed = new JSONArray();
+                    for (int i = 0; i < keep; i++) trimmed.put(els.get(i));
+                    result.put("elements", trimmed);
+                }
+            }
+            enc = BridgeCrypto.encryptJson(secret, envelope.toString());
+            if (enc.length() <= GAS_MAX_RESULT_CHARS) return enc;
+        }
+        return enc;
     }
 
     private String postGasJsonWithRetry(String urlStr, String jsonBody) {
@@ -208,10 +261,20 @@ public final class BrowserBridgeClient {
 
     /**
      * Explicit redirect follower for GET (handles Google Apps Script's 302 -> script.googleusercontent.com).
+     * When restrictToGasHosts is true (GAS mode only), every URL in the chain must
+     * be https and hosted on script.google.com / script.googleusercontent.com.
      */
     private String httpGetFollowingRedirects(String urlStr, int connectMs, int readMs) throws Exception {
+        return httpGetFollowingRedirects(urlStr, connectMs, readMs, false);
+    }
+
+    private String httpGetFollowingRedirects(String urlStr, int connectMs, int readMs,
+                                             boolean restrictToGasHosts) throws Exception {
         String current = urlStr;
         for (int hops = 0; hops < 5; hops++) {
+            if (restrictToGasHosts) {
+                validateGasHost(current);
+            }
             HttpURLConnection conn = null;
             try {
                 conn = (HttpURLConnection) new URL(current).openConnection();
@@ -227,7 +290,11 @@ public final class BrowserBridgeClient {
                     if (loc == null || loc.isEmpty()) {
                         throw new Exception("Redirect without Location");
                     }
-                    current = loc;
+                    URL next = new URL(new URL(current), loc);
+                    if (restrictToGasHosts) {
+                        validateGasHost(next.toString());
+                    }
+                    current = next.toString();
                     continue;
                 }
                 if (code < 200 || code >= 300) {
@@ -268,7 +335,7 @@ public final class BrowserBridgeClient {
                 if (loc == null || loc.isEmpty()) {
                     return "{\"ok\":true}";
                 }
-                return httpGetFollowingRedirects(loc, 15_000, 20_000);
+                return httpGetFollowingRedirects(loc, 15_000, 20_000, true);
             }
             if (code < 200 || code >= 300) {
                 throw new Exception("HTTP " + code);
@@ -277,6 +344,19 @@ public final class BrowserBridgeClient {
         } finally {
             if (conn != null) conn.disconnect();
             activeConn = null;
+        }
+    }
+
+    /** GAS mode may only ever talk to Google Apps Script hosts over https. */
+    private static void validateGasHost(String urlStr) throws Exception {
+        URL u = new URL(urlStr);
+        if (!"https".equals(u.getProtocol())) {
+            throw new Exception("Blocked non-https URL in GAS mode");
+        }
+        String host = u.getHost();
+        if (!"script.google.com".equals(host)
+                && !"script.googleusercontent.com".equals(host)) {
+            throw new Exception("Blocked unexpected host in GAS mode: " + host);
         }
     }
 
