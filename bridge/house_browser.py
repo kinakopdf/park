@@ -157,7 +157,7 @@ def is_gas_url(url: str) -> bool:
 # Mode 1: Google Apps Script (script.google.com) E2EE transport
 # ---------------------------------------------------------------------------
 def gas_get_json(url: str, timeout: float = 20.0) -> dict:
-    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0 (Linux; Android 16; SM-F946B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"})
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "Connection": "close", "User-Agent": "Mozilla/5.0 (Linux; Android 16; SM-F946B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -167,7 +167,7 @@ def gas_post_json(url: str, payload: dict, timeout: float = 20.0) -> dict:
     req = urllib.request.Request(
         url,
         data=data,
-        headers={"Content-Type": "application/json; charset=utf-8", "Accept": "application/json", "User-Agent": "Mozilla/5.0 (Linux; Android 16; SM-F946B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"},
+        headers={"Content-Type": "application/json; charset=utf-8", "Accept": "application/json", "Connection": "close", "User-Agent": "Mozilla/5.0 (Linux; Android 16; SM-F946B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"},
         method="POST",
     )
     # urllib automatically follows GAS's 302 -> script.googleusercontent.com as GET

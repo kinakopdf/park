@@ -22,15 +22,15 @@
  * 1キーに全部をまとめると、読み直して丸ごと書き戻す際に別の書込を
  * 上書きして消してしまう事故が起きるため、この形にしています。
  * Workers KV 無料枠（書込 1,000回/日）を守るため:
- * - 空の poll では書込をしません（在席 seen の書込は約100秒に1回まで間引き）
+ * - 空の poll では書込をしません（在席 seen の書込は約300秒に1回まで間引き）
  * - 結果は KV の有効期限（300秒）で自動的に消えます
  */
 
 const VERSION = "2.7.1";
 const RESULT_TTL_MS = 300 * 1000;
 const RESULT_TTL_SEC = 300;
-const SEEN_WRITE_THROTTLE_MS = 100 * 1000;
-const ONLINE_THRESHOLD_SEC = 170;
+const SEEN_WRITE_THROTTLE_MS = 300 * 1000;
+const ONLINE_THRESHOLD_SEC = 360;
 const QUEUE_CAP = 20;
 
 export default {
