@@ -198,14 +198,26 @@ def send_via_gas(gas_url: str, secret: str, tab: int, cmd: dict, timeout: float,
 
     deadline = time.time() + timeout
     poll_url = f"{gas_url}?op=get_result&chan={urllib.parse.quote(chan)}&id={urllib.parse.quote(cmd_id)}"
+    fail_streak = 0
     while time.time() < deadline:
         try:
             r = gas_get_json(poll_url, timeout=15.0)
-            if r.get("ok") and r.get("ready"):
-                env = decrypt_json(secret, r.get("enc", ""))
-                return env.get("result", {"ok": True})
         except Exception as e:
-            return {"ok": False, "transportError": True, "error": f"中継結果取得失敗: {e}"}
+            # Transient cuts (e.g. RemoteDisconnected) must not abandon the
+            # channel on the first hiccup: the phone may already be running
+            # the command. Give up only after several failures in a row.
+            fail_streak += 1
+            if fail_streak >= 5:
+                return {"ok": False, "transportError": True, "error": f"中継結果取得失敗: {e}"}
+            time.sleep(1.0)
+            continue
+        fail_streak = 0
+        if r.get("ok") and r.get("ready"):
+            try:
+                env = decrypt_json(secret, r.get("enc", ""))
+            except Exception as e:
+                return {"ok": False, "transportError": True, "error": f"中継結果の復号失敗: {e}"}
+            return env.get("result", {"ok": True})
         time.sleep(1.0)
 
     return {
