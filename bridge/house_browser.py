@@ -183,35 +183,44 @@ def send_via_gas(gas_url: str, secret: str, tab: int, cmd: dict, timeout: float,
     cmd["ts"] = int(time.time())
     enc_cmd = encrypt_json(secret, cmd)
 
-    try:
-        enq = gas_post_json(gas_url, {
-            "op": "cmd",
-            "chan": chan,
-            "tab": tab,
-            "id": cmd_id,
-            "enc": enc_cmd,
-        })
-        if not enq.get("ok"):
-            return {"ok": False, "transportError": True, "error": f"中継キュー登録エラー: {enq}"}
-    except Exception as e:
-        return {"ok": False, "transportError": True, "error": f"中継送信失敗: {e}"}
+    enq = None
+    last_err = None
+    for _attempt in range(3):
+        try:
+            enq = gas_post_json(gas_url, {
+                "op": "cmd",
+                "chan": chan,
+                "tab": tab,
+                "id": cmd_id,
+                "enc": enc_cmd,
+            })
+            break
+        except Exception as e:
+            # A cut here does not prove the command never landed; retrying
+            # with the same id is safe (the phone deduplicates by id).
+            last_err = e
+            time.sleep(2.0)
+    if enq is None:
+        return {"ok": False, "transportError": True, "error": f"中継送信失敗: {last_err}"}
+    if not enq.get("ok"):
+        return {"ok": False, "transportError": True, "error": f"中継キュー登録エラー: {enq}"}
 
     deadline = time.time() + timeout
     poll_url = f"{gas_url}?op=get_result&chan={urllib.parse.quote(chan)}&id={urllib.parse.quote(cmd_id)}"
-    fail_streak = 0
+    last_ok_at = time.time()
     while time.time() < deadline:
         try:
             r = gas_get_json(poll_url, timeout=15.0)
         except Exception as e:
-            # Transient cuts (e.g. RemoteDisconnected) must not abandon the
-            # channel on the first hiccup: the phone may already be running
-            # the command. Give up only after several failures in a row.
-            fail_streak += 1
-            if fail_streak >= 5:
+            # Transient cuts (e.g. RemoteDisconnected) come in bursts and
+            # must not abandon the channel: the phone may already be running
+            # the command. Give up only when no response at all has come
+            # back for a long stretch.
+            if time.time() - last_ok_at >= 20.0:
                 return {"ok": False, "transportError": True, "error": f"中継結果取得失敗: {e}"}
             time.sleep(1.0)
             continue
-        fail_streak = 0
+        last_ok_at = time.time()
         if r.get("ok") and r.get("ready"):
             try:
                 env = decrypt_json(secret, r.get("enc", ""))
@@ -241,7 +250,8 @@ def send_with_failover(channels: list, secret: str, tab: int, cmd: dict, timeout
     Retries on the next channel only when the first attempt hit a transport
     problem (send failure / no answer), reusing the same command id: the phone
     deduplicates by id and re-posts its cached result instead of executing
-    twice. Total wait is about 60s at most (or the caller's timeout when it is
+    twice. The first channel gets up to 40s (its results can lag a little);
+    total wait is about 100s at most (or the caller's timeout when it is
     larger, e.g. recipes, whose first attempt is never cut short).
     """
     if len(channels) == 1:
@@ -250,7 +260,7 @@ def send_with_failover(channels: list, secret: str, tab: int, cmd: dict, timeout
         return res
     cmd_id = uuid.uuid4().hex[:12]
     started = time.time()
-    first_timeout = timeout if cmd.get("action") == "run_recipe" else min(25.0, timeout)
+    first_timeout = timeout if cmd.get("action") == "run_recipe" else min(40.0, timeout)
     first = send_via_gas(channels[0], secret, tab, cmd, timeout=first_timeout, cmd_id=cmd_id)
     if first.get("ok") or not first.get("transportError"):
         first.pop("transportError", None)
