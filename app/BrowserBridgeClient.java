@@ -31,6 +31,9 @@ public final class BrowserBridgeClient {
     private static final long GAS_ACTIVE_INTERVAL_MS = 1500L;
     private static final long GAS_IDLE_INTERVAL_MS = 5000L;
     private static final long GAS_ACTIVE_WINDOW_MS = 60_000L;
+    private static final long SUB_IDLE_INTERVAL_MS = 60_000L;
+    private static final long SUB_BOOST_WINDOW_MS = 150_000L;
+    private static final int MAX_CACHED_RESULTS = 20;
 
     private final Context appContext;
     private final int tabIndex;
@@ -38,6 +41,14 @@ public final class BrowserBridgeClient {
     /** Recently processed GAS command IDs (insertion-ordered) for replay/dup protection. */
     private final java.util.LinkedHashSet<String> processedGasCmdIds =
             new java.util.LinkedHashSet<>();
+
+    /** Encrypted results of recent commands, kept so a duplicate delivery on the
+     *  other channel (CLI failover resend) can be answered without re-executing. */
+    private final java.util.LinkedHashMap<String, String> recentResults =
+            new java.util.LinkedHashMap<>();
+
+    /** Until this time (ms), the sub channel polls at the active interval too. */
+    private volatile long subBoostUntilMs = 0L;
 
     private volatile boolean running;
     private volatile String statusMessage = "停止中";
@@ -61,8 +72,8 @@ public final class BrowserBridgeClient {
             return;
         }
         running = true;
-        if (cfg.isGasMode()) {
-            statusMessage = "Apps Script へ接続中...";
+        if (cfg.hasRelayChannels()) {
+            statusMessage = cfg.channelLabel(cfg.mainChannelUrl()) + " へ接続中...";
         } else if (cfg.isNtfyMode()) {
             statusMessage = "ntfy.sh へ接続中...";
         } else {
@@ -71,8 +82,8 @@ public final class BrowserBridgeClient {
         workerThread = new Thread(new Runnable() {
             @Override
             public void run() {
-                if (cfg.isGasMode()) {
-                    gasPollLoop(cfg);
+                if (cfg.hasRelayChannels()) {
+                    relayPollLoop(cfg);
                 } else if (cfg.isNtfyMode()) {
                     ntfyStreamLoop(cfg);
                 } else {
@@ -102,9 +113,30 @@ public final class BrowserBridgeClient {
     }
 
     // ------------------------------------------------------------------
-    // Mode 1: Google Apps Script (script.google.com) E2EE adaptive polling
+    // Mode 1: GAS-protocol relays (Apps Script / Cloudflare Workers) E2EE polling.
+    // v2.7.0: up to two channels. Main polls adaptively (1.5s active / 5s idle);
+    // the sub channel (registered only when both URLs are set) watches every
+    // 60s and boosts to 1.5s for 150s after it delivers a command, so a
+    // one-way outage on the main channel heals without draining the battery.
     // ------------------------------------------------------------------
-    private void gasPollLoop(BridgeConfig cfg) {
+    private static final class RelayChannel {
+        final String url;
+        final String label;
+        final boolean gasHostRestricted;
+        final boolean main;
+        long nextPollAtMs = 0L;
+        long lastActivityAtMs = 0L;
+        long backoffMs = 2000L;
+
+        RelayChannel(String url, String label, boolean main) {
+            this.url = url;
+            this.label = label;
+            this.main = main;
+            this.gasHostRestricted = BridgeConfig.isGasUrl(url);
+        }
+    }
+
+    private void relayPollLoop(BridgeConfig cfg) {
         String chan;
         try {
             chan = BridgeCrypto.deriveTopic(cfg.token, "gas", 0);
@@ -113,47 +145,82 @@ public final class BrowserBridgeClient {
             return;
         }
 
-        long backoffMs = 2000L;
-        long lastActivityAt = 0L;
+        java.util.ArrayList<RelayChannel> channels = new java.util.ArrayList<>();
+        String mainUrl = cfg.mainChannelUrl();
+        channels.add(new RelayChannel(mainUrl, cfg.channelLabel(mainUrl), true));
+        String subUrl = cfg.subChannelUrl();
+        if (!subUrl.isEmpty()) {
+            channels.add(new RelayChannel(subUrl, cfg.channelLabel(subUrl), false));
+        }
 
         while (running && !Thread.currentThread().isInterrupted()) {
-            try {
-                String pollUrl = cfg.relayUrl + "?op=poll&chan=" + chan + "&tab=" + tabIndex;
-                String respText = httpGetFollowingRedirects(pollUrl, 15_000, 20_000, true);
-                JSONObject resp = new JSONObject(respText);
-                if (!resp.optBoolean("ok", false)) {
-                    statusMessage = "GAS エラー: " + resp.optString("error", "unknown");
-                    sleepInterruptible(backoffMs);
-                    backoffMs = Math.min(15_000L, backoffMs * 2L);
-                    continue;
+            long now = System.currentTimeMillis();
+            long sleepMs = Long.MAX_VALUE;
+            for (RelayChannel ch : channels) {
+                if (ch.nextPollAtMs <= now) {
+                    pollRelayChannelOnce(cfg, chan, ch);
                 }
-                backoffMs = 2000L;
-                if (resp.optBoolean("hasCommand", false)) {
-                    lastActivityAt = System.currentTimeMillis();
-                    String enc = resp.optString("enc", "");
-                    String cmdId = resp.optString("id", "");
-                    handleGasCommand(cfg, chan, cmdId, enc);
-                    // Immediately check if another command is queued
-                    continue;
-                } else {
-                    if (!statusMessage.startsWith("待機中（最終実行:")) {
-                        statusMessage = "待機中（Apps Script 接続OK）";
-                    }
-                }
-                long interval = (System.currentTimeMillis() - lastActivityAt) < GAS_ACTIVE_WINDOW_MS
-                        ? GAS_ACTIVE_INTERVAL_MS
-                        : GAS_IDLE_INTERVAL_MS;
-                sleepInterruptible(interval);
-            } catch (Exception e) {
-                if (!running) break;
-                statusMessage = "GAS 再接続待機中 (" + e.getClass().getSimpleName() + ")";
-                sleepInterruptible(backoffMs);
-                backoffMs = Math.min(15_000L, backoffMs * 2L);
+                long wait = ch.nextPollAtMs - System.currentTimeMillis();
+                if (wait < sleepMs) sleepMs = wait;
+            }
+            if (sleepMs == Long.MAX_VALUE) sleepMs = 500L;
+            if (sleepMs > 0L) {
+                sleepInterruptible(Math.min(sleepMs, 1000L));
             }
         }
     }
 
-    private void handleGasCommand(BridgeConfig cfg, String chan, String fallbackId, String encPayload) {
+    private void pollRelayChannelOnce(BridgeConfig cfg, String chan, RelayChannel ch) {
+        long now = System.currentTimeMillis();
+        try {
+            String pollUrl = ch.url + "?op=poll&chan=" + chan + "&tab=" + tabIndex;
+            String respText = httpGetFollowingRedirects(pollUrl, 15_000, 20_000, ch.gasHostRestricted);
+            JSONObject resp = new JSONObject(respText);
+            if (!resp.optBoolean("ok", false)) {
+                if (ch.main) {
+                    statusMessage = ch.label + " エラー: " + resp.optString("error", "unknown");
+                }
+                ch.nextPollAtMs = now + ch.backoffMs;
+                ch.backoffMs = Math.min(15_000L, ch.backoffMs * 2L);
+                return;
+            }
+            ch.backoffMs = 2000L;
+            if (resp.optBoolean("hasCommand", false)) {
+                ch.lastActivityAtMs = now;
+                if (!ch.main) {
+                    subBoostUntilMs = now + SUB_BOOST_WINDOW_MS;
+                }
+                String enc = resp.optString("enc", "");
+                String cmdId = resp.optString("id", "");
+                handleRelayCommand(cfg, ch, chan, cmdId, enc);
+                // Immediately check if another command is queued on this channel
+                ch.nextPollAtMs = System.currentTimeMillis();
+                return;
+            }
+            if (ch.main && !statusMessage.startsWith("待機中（最終実行:")) {
+                statusMessage = "待機中（" + ch.label + " 接続OK）";
+            }
+            long interval;
+            if (ch.main) {
+                interval = (now - ch.lastActivityAtMs) < GAS_ACTIVE_WINDOW_MS
+                        ? GAS_ACTIVE_INTERVAL_MS
+                        : GAS_IDLE_INTERVAL_MS;
+            } else {
+                interval = now < subBoostUntilMs ? GAS_ACTIVE_INTERVAL_MS : SUB_IDLE_INTERVAL_MS;
+            }
+            ch.nextPollAtMs = now + interval;
+        } catch (Exception e) {
+            if (!running) return;
+            if (ch.main) {
+                statusMessage = ch.label + " 再接続待機中 (" + e.getClass().getSimpleName() + ")";
+            }
+            ch.nextPollAtMs = System.currentTimeMillis() + ch.backoffMs;
+            ch.backoffMs = Math.min(15_000L, ch.backoffMs * 2L);
+        }
+    }
+
+    private void handleRelayCommand(BridgeConfig cfg, RelayChannel ch, String chan,
+                                    String fallbackId, String encPayload) {
         try {
             String jsonStr = BridgeCrypto.decryptJson(cfg.token, encPayload);
             JSONObject cmd = new JSONObject(jsonStr);
@@ -164,17 +231,30 @@ public final class BrowserBridgeClient {
             }
             String cmdId = cmd.optString("id", fallbackId);
             if (!cmdId.isEmpty()) {
+                boolean duplicate;
                 synchronized (processedGasCmdIds) {
-                    if (processedGasCmdIds.contains(cmdId)) {
-                        // Duplicate delivery of an already-processed command: ignore.
-                        return;
+                    duplicate = processedGasCmdIds.contains(cmdId);
+                    if (!duplicate) {
+                        processedGasCmdIds.add(cmdId);
+                        while (processedGasCmdIds.size() > MAX_PROCESSED_CMD_IDS) {
+                            java.util.Iterator<String> it = processedGasCmdIds.iterator();
+                            it.next();
+                            it.remove();
+                        }
                     }
-                    processedGasCmdIds.add(cmdId);
-                    while (processedGasCmdIds.size() > MAX_PROCESSED_CMD_IDS) {
-                        java.util.Iterator<String> it = processedGasCmdIds.iterator();
-                        it.next();
-                        it.remove();
+                }
+                if (duplicate) {
+                    // Same command delivered again (e.g. CLI failover resend on the
+                    // other channel): re-post the cached result here, never re-execute.
+                    String cached;
+                    synchronized (recentResults) {
+                        cached = recentResults.get(cmdId);
                     }
+                    if (cached != null) {
+                        postResultToChannel(cfg, ch, chan, cmdId, cached);
+                        statusMessage = "待機中（重複コマンドへ結果を再送）";
+                    }
+                    return;
                 }
             }
             String action = cmd.optString("action", "");
@@ -189,23 +269,38 @@ public final class BrowserBridgeClient {
             envelope.put("ts", System.currentTimeMillis() / 1000L);
             envelope.put("result", result);
             String encResult = encryptResultFittingGas(cfg.token, envelope, result);
+            if (!cmdId.isEmpty()) {
+                synchronized (recentResults) {
+                    recentResults.put(cmdId, encResult);
+                    while (recentResults.size() > MAX_CACHED_RESULTS) {
+                        java.util.Iterator<String> it = recentResults.keySet().iterator();
+                        it.next();
+                        it.remove();
+                    }
+                }
+            }
 
-            JSONObject postBody = new JSONObject();
-            postBody.put("op", "result");
-            postBody.put("chan", chan);
-            postBody.put("tab", tabIndex);
-            postBody.put("id", cmdId);
-            postBody.put("enc", encResult);
-
-            String postErr = postGasJsonWithRetry(cfg.relayUrl, postBody.toString());
+            String postErr = postResultToChannel(cfg, ch, chan, cmdId, encResult);
             if (postErr == null) {
                 statusMessage = "待機中（最終実行: " + action + "）";
             } else {
-                statusMessage = "GAS 結果送信失敗: " + postErr;
+                statusMessage = ch.label + " 結果送信失敗: " + postErr;
             }
         } catch (Exception e) {
             statusMessage = "コマンド処理エラー: " + e.getClass().getSimpleName();
         }
+    }
+
+    /** Posts an encrypted result envelope to the channel the command arrived on. */
+    private String postResultToChannel(BridgeConfig cfg, RelayChannel ch, String chan,
+                                       String cmdId, String encResult) throws Exception {
+        JSONObject postBody = new JSONObject();
+        postBody.put("op", "result");
+        postBody.put("chan", chan);
+        postBody.put("tab", tabIndex);
+        postBody.put("id", cmdId);
+        postBody.put("enc", encResult);
+        return postGasJsonWithRetry(ch.url, postBody.toString(), ch.gasHostRestricted);
     }
 
     /**
@@ -225,6 +320,13 @@ public final class BrowserBridgeClient {
                     result.put("text", t.substring(0, limit) + "\n...(省略)");
                 }
             }
+            if (result.has("outline")) {
+                String ol = result.optString("outline", "");
+                int olimit = Math.min(limit, 12000);
+                if (ol.length() > olimit) {
+                    result.put("outline", ol.substring(0, olimit) + "\n...(省略)");
+                }
+            }
             if (limit <= 12000 && result.has("elements")) {
                 JSONArray els = result.optJSONArray("elements");
                 int keep = limit <= 4000 ? 25 : 50;
@@ -240,12 +342,12 @@ public final class BrowserBridgeClient {
         return enc;
     }
 
-    private String postGasJsonWithRetry(String urlStr, String jsonBody) {
+    private String postGasJsonWithRetry(String urlStr, String jsonBody, boolean restrictToGasHosts) {
         byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
         String lastErr = "unknown";
         for (int attempt = 1; attempt <= 3; attempt++) {
             try {
-                String respText = httpPostGasFollowingRedirects(urlStr, bytes);
+                String respText = httpPostGasFollowingRedirects(urlStr, bytes, restrictToGasHosts);
                 JSONObject resp = new JSONObject(respText);
                 if (resp.optBoolean("ok", false)) {
                     return null;
@@ -312,7 +414,8 @@ public final class BrowserBridgeClient {
     /**
      * GAS executes doPost() and responds with 302 -> script.googleusercontent.com (which expects GET).
      */
-    private String httpPostGasFollowingRedirects(String urlStr, byte[] bodyBytes) throws Exception {
+    private String httpPostGasFollowingRedirects(String urlStr, byte[] bodyBytes,
+                                                 boolean restrictToGasHosts) throws Exception {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
@@ -335,7 +438,7 @@ public final class BrowserBridgeClient {
                 if (loc == null || loc.isEmpty()) {
                     return "{\"ok\":true}";
                 }
-                return httpGetFollowingRedirects(loc, 15_000, 20_000, true);
+                return httpGetFollowingRedirects(loc, 15_000, 20_000, restrictToGasHosts);
             }
             if (code < 200 || code >= 300) {
                 throw new Exception("HTTP " + code);

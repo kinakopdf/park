@@ -1,10 +1,10 @@
-# Muse へそのまま渡す説明文・指示書（パーク v2.4.2 Google Apps Script サーバー不要版）
+# Muse へそのまま渡す説明文・指示書（パーク v2.7.0 Google Apps Script サーバー不要版）
 
 以下をそのまま自分の Muse に渡して使ってください。
 
 ---
 
-## このキット（パーク v2.4.2）の仕組み
+## このキット（パーク v2.7.0）の仕組み
 
 - **サーバー契約不要・新規登録不要・無料・固定 URL** で、あなたの VM（Muse Secure VM）とユーザーのスマホ上の「パーク」をつなぐ自動操作キットです。
 - 中継には、ユーザー自身の Google アカウントで作った **Google Apps Script（`https://script.google.com/macros/s/.../exec`）** を使います。
@@ -14,7 +14,7 @@
 ## 初回セットアップ手順
 
 ### ステップ1：APK をビルドしてユーザーに渡す（Muse が実行）
-- 既存の `kinakopdf/house` の `app/res/`（アイコン）を残したまま、このキットの `app/` を上書きして `./app/build.sh` を実行し、`app/out/house.apk`（versionName 2.4.2）をユーザーに渡してインストールしてもらってください。
+- 既存の `kinakopdf/house` の `app/res/`（アイコン）を残したまま、このキットの `app/` を上書きして `./app/build.sh` を実行し、`app/out/house.apk`（versionName 2.7.0）をユーザーに渡してインストールしてもらってください。
 
 ### ステップ2：ユーザーに Google Apps Script をデプロイしてもらう（初回のみ約2分）
 - 同梱の `gas/Code.gs` をユーザーに渡し、次の手順でウェブアプリ URL を発行してもらってください：
@@ -33,7 +33,7 @@ python3 bridge/house_browser.py init --gas-url "https://script.google.com/macros
 - 出力された `secret`（`house-...`）をユーザーに伝え、スマホの「パーク」で以下を設定してもらいます：
   - 右下 `⋮` →「自動操作ブリッジ設定」
   - 「自動操作ブリッジを有効化」を ON
-  - 「合言葉 / トークン」に `secret`、「中継 URL」に GAS の URL を貼り付けて保存
+  - 「合言葉 / トークン」に `secret`、「GAS の URL」に GAS の URL を貼り付けて保存
   - 右下 `⋮` →「バッテリー最適化を除外（Doze対策）」も設定
 - 疎通確認：
 ```bash
@@ -42,6 +42,13 @@ python3 bridge/house_browser.py --tab 1 ping
 ```
 - `status` で `online: true`、`ping` で `{"ok": true, ...}` が返れば開通完了です！
 
+### ステップ4（任意）：予備の伝言板（Cloudflare Workers）
+- GAS が詰まったときの予備に、同梱の `cloudflare/worker.js` を Cloudflare Workers（無料）へ
+  デプロイし、KV 名前空間を変数名 `PARK_KV` で紐付けると、もう一つの伝言板になります。
+- `python3 bridge/house_browser.py init --workers-url "https://<名前>.<サブドメイン>.workers.dev"`
+  で登録し、スマホ側の設定でも「Workers の URL」に同じ URL を貼ってもらってください。
+  両方ある場合は Workers がメイン、GAS がサブに自動でなります。
+
 ## 日常のブラウザ自動操作コマンド（Muse が実行）
 
 ```bash
@@ -49,7 +56,11 @@ python3 bridge/house_browser.py --tab 1 open "https://example.com"
 python3 bridge/house_browser.py --tab 1 read
 python3 bridge/house_browser.py --tab 1 type 2 "検索キーワード"
 python3 bridge/house_browser.py --tab 1 click 5
+python3 bridge/house_browser.py --tab 1 click-text "検索"
+python3 bridge/house_browser.py --tab 1 type-text "名前" "山田"
+python3 bridge/house_browser.py --tab 1 read --mode tree
 python3 bridge/house_browser.py --tab 1 scroll 600
+python3 bridge/house_browser.py --tab 1 recipe recipe.json
 ```
 
 ## 安全ルール（必ず守ること）

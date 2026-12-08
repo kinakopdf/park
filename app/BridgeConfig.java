@@ -8,13 +8,15 @@ import java.io.FileOutputStream;
 import java.util.Properties;
 
 /**
- * Per-tab bridge configuration supporting 3 modes automatically by relayUrl:
- *  1) GAS E2EE mode (recommended, zero server rental):
- *     relayUrl starts with https://script.google.com/
- *  2) ntfy.sh E2EE mode (zero account):
- *     relayUrl is empty or https://ntfy.sh
- *  3) Custom HTTPS relay mode (relay_server.py):
- *     any other https:// URL
+ * Per-tab bridge configuration.
+ *
+ * v2.7.0: two GAS-protocol relay channels can be registered (gasUrl / workersUrl).
+ * Priority is automatic (no manual switch):
+ *  - workersUrl set        -> Workers is the main channel
+ *  - gasUrl also set       -> Apps Script becomes the sub channel (slow watch)
+ *  - only gasUrl set       -> Apps Script is the main channel
+ * Legacy single relayUrl configs keep working: a GAS or workers.dev relayUrl is
+ * adopted into the matching channel field; ntfy.sh / custom relays stay legacy.
  */
 public final class BridgeConfig {
 
@@ -24,28 +26,98 @@ public final class BridgeConfig {
     public final String relayUrl;
     public final String token; // shared secret (GAS / ntfy E2EE) or Bearer token (custom relay)
     public final boolean allowEval;
+    public final String gasUrl;
+    public final String workersUrl;
 
     public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval) {
+        this(enabled, relayUrl, token, allowEval, "", "");
+    }
+
+    public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval,
+                        String gasUrl, String workersUrl) {
         this.enabled = enabled;
-        this.relayUrl = normalizeUrl(relayUrl);
         this.token = token != null ? token.trim() : "";
         this.allowEval = allowEval;
+        String g = normalizeUrl(gasUrl);
+        String w = normalizeUrl(workersUrl);
+        String r = normalizeUrl(relayUrl);
+        if (g.isEmpty() && isGasUrl(r)) {
+            g = r;
+        }
+        if (w.isEmpty() && isWorkersUrl(r)) {
+            w = r;
+        }
+        this.gasUrl = g;
+        this.workersUrl = w;
+        this.relayUrl = r;
+    }
+
+    public static boolean isGasUrl(String u) {
+        return u != null && (u.startsWith("https://script.google.com/")
+                || u.startsWith("https://script.googleusercontent.com/"));
+    }
+
+    public static boolean isWorkersUrl(String u) {
+        if (u == null || !u.startsWith("https://")) {
+            return false;
+        }
+        return u.contains(".workers.dev/") || u.endsWith(".workers.dev");
     }
 
     public boolean isGasMode() {
-        return relayUrl.startsWith("https://script.google.com/")
-                || relayUrl.startsWith("https://script.googleusercontent.com/");
+        return isGasUrl(relayUrl);
     }
 
     public boolean isNtfyMode() {
         return relayUrl.isEmpty() || relayUrl.equals(DEFAULT_NTFY_BASE);
     }
 
+    /** Main GAS-protocol channel URL (Workers wins), or "" if none is registered. */
+    public String mainChannelUrl() {
+        if (!workersUrl.isEmpty()) return workersUrl;
+        if (!gasUrl.isEmpty()) return gasUrl;
+        return "";
+    }
+
+    /** Sub GAS-protocol channel URL (the other one), or "" in single-channel setups. */
+    public String subChannelUrl() {
+        if (!workersUrl.isEmpty() && !gasUrl.isEmpty()) return gasUrl;
+        return "";
+    }
+
+    public boolean hasRelayChannels() {
+        return !mainChannelUrl().isEmpty();
+    }
+
+    public String channelLabel(String url) {
+        return url != null && url.equals(workersUrl) ? "Workers" : "Apps Script";
+    }
+
+    /** Human-readable summary of the automatic main/sub decision, for the settings UI. */
+    public String modeSummary() {
+        if (!workersUrl.isEmpty() && !gasUrl.isEmpty()) {
+            return "メイン：Workers / サブ：Apps Script";
+        }
+        if (!workersUrl.isEmpty()) {
+            return "メイン：Workers";
+        }
+        if (!gasUrl.isEmpty()) {
+            return "メイン：Apps Script";
+        }
+        if (isNtfyMode()) {
+            return "ntfy.sh（従来モード）";
+        }
+        if (!relayUrl.isEmpty()) {
+            return "カスタム中継（従来モード）";
+        }
+        return "未設定";
+    }
+
     public boolean isReady() {
         if (!enabled || token.isEmpty()) {
             return false;
         }
-        return isGasMode() || isNtfyMode() || relayUrl.startsWith("https://");
+        return hasRelayChannels() || isNtfyMode() || relayUrl.startsWith("https://");
     }
 
     private static String normalizeUrl(String raw) {
@@ -75,7 +147,9 @@ public final class BridgeConfig {
         String url = p.getProperty("relayUrl", "");
         String token = p.getProperty("token", "");
         boolean allowEval = "true".equals(p.getProperty("allowEval", "false"));
-        return new BridgeConfig(enabled, url, token, allowEval);
+        String gas = p.getProperty("gasUrl", "");
+        String workers = p.getProperty("workersUrl", "");
+        return new BridgeConfig(enabled, url, token, allowEval, gas, workers);
     }
 
     public static void save(Context ctx, int tabIndex, BridgeConfig cfg) {
@@ -87,6 +161,8 @@ public final class BridgeConfig {
         p.setProperty("relayUrl", cfg.relayUrl);
         p.setProperty("token", cfg.token);
         p.setProperty("allowEval", cfg.allowEval ? "true" : "false");
+        p.setProperty("gasUrl", cfg.gasUrl);
+        p.setProperty("workersUrl", cfg.workersUrl);
         try {
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 p.store(out, "House bridge config tab" + tabIndex);

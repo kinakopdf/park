@@ -855,6 +855,13 @@ public abstract class BaseTabActivity extends Activity {
         statusView.setPadding(0, 0, 0, 16);
         box.addView(statusView);
 
+        TextView modeView = new TextView(this);
+        modeView.setText("現在の経路: " + current.modeSummary()
+                + "（両方入れると Workers がメイン、Apps Script が予備になります）");
+        modeView.setTextSize(12f);
+        modeView.setPadding(0, 0, 0, 16);
+        box.addView(modeView);
+
         final CheckBox cbEnable = new CheckBox(this);
         cbEnable.setText("自動操作ブリッジを有効化（画面オフ常駐を自動ON）");
         cbEnable.setChecked(current.enabled);
@@ -866,11 +873,17 @@ public abstract class BaseTabActivity extends Activity {
         inputToken.setText(current.token);
         box.addView(inputToken);
 
-        final EditText inputUrl = new EditText(this);
-        inputUrl.setSingleLine(true);
-        inputUrl.setHint("GAS 中継 URL (https://script.google.com/macros/s/.../exec)");
-        inputUrl.setText(current.relayUrl);
-        box.addView(inputUrl);
+        final EditText inputGasUrl = new EditText(this);
+        inputGasUrl.setSingleLine(true);
+        inputGasUrl.setHint("GAS URL (https://script.google.com/macros/s/.../exec)");
+        inputGasUrl.setText(current.gasUrl);
+        box.addView(inputGasUrl);
+
+        final EditText inputWorkersUrl = new EditText(this);
+        inputWorkersUrl.setSingleLine(true);
+        inputWorkersUrl.setHint("Cloudflare Workers URL (https://...workers.dev)");
+        inputWorkersUrl.setText(current.workersUrl);
+        box.addView(inputWorkersUrl);
 
         final CheckBox cbEval = new CheckBox(this);
         cbEval.setText("任意の JS 実行 (eval) を許可（上級者向け）");
@@ -884,7 +897,8 @@ public abstract class BaseTabActivity extends Activity {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         boolean enabled = cbEnable.isChecked();
-                        String url = inputUrl.getText().toString().trim();
+                        String gasUrl = inputGasUrl.getText().toString().trim();
+                        String workersUrl = inputWorkersUrl.getText().toString().trim();
                         String tok = inputToken.getText().toString().trim();
                         boolean allowEval = cbEval.isChecked();
                         if (enabled && tok.isEmpty()) {
@@ -899,13 +913,21 @@ public abstract class BaseTabActivity extends Activity {
                                     Toast.LENGTH_LONG).show();
                             return;
                         }
-                        if (enabled && !url.isEmpty() && !url.startsWith("https://")) {
+                        if (enabled && ((!gasUrl.isEmpty() && !gasUrl.startsWith("https://"))
+                                || (!workersUrl.isEmpty() && !workersUrl.startsWith("https://")))) {
                             Toast.makeText(BaseTabActivity.this,
-                                    "カスタム中継 URL は https:// で始めるか、空欄（ntfy.sh）にしてください",
+                                    "中継 URL は https:// で始めてください（空欄も可）",
                                     Toast.LENGTH_LONG).show();
                             return;
                         }
-                        BridgeConfig next = new BridgeConfig(enabled, url, tok, allowEval);
+                        BridgeConfig next;
+                        if (gasUrl.isEmpty() && workersUrl.isEmpty() && !current.hasRelayChannels()) {
+                            // No relay channels before or now: keep the legacy single-URL config (ntfy / custom relay).
+                            next = new BridgeConfig(enabled, current.relayUrl, tok, allowEval);
+                        } else {
+                            BridgeConfig tmp = new BridgeConfig(enabled, "", tok, allowEval, gasUrl, workersUrl);
+                            next = new BridgeConfig(enabled, tmp.mainChannelUrl(), tok, allowEval, gasUrl, workersUrl);
+                        }
                         BridgeConfig.save(BaseTabActivity.this, tabIndex(), next);
                         if (enabled) {
                             if (holder.isKeepAliveEnabled()) {

@@ -157,7 +157,7 @@ def is_gas_url(url: str) -> bool:
 # Mode 1: Google Apps Script (script.google.com) E2EE transport
 # ---------------------------------------------------------------------------
 def gas_get_json(url: str, timeout: float = 20.0) -> dict:
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0 (Linux; Android 16; SM-F946B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -167,7 +167,7 @@ def gas_post_json(url: str, payload: dict, timeout: float = 20.0) -> dict:
     req = urllib.request.Request(
         url,
         data=data,
-        headers={"Content-Type": "application/json; charset=utf-8", "Accept": "application/json"},
+        headers={"Content-Type": "application/json; charset=utf-8", "Accept": "application/json", "User-Agent": "Mozilla/5.0 (Linux; Android 16; SM-F946B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"},
         method="POST",
     )
     # urllib automatically follows GAS's 302 -> script.googleusercontent.com as GET
@@ -175,9 +175,9 @@ def gas_post_json(url: str, payload: dict, timeout: float = 20.0) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def send_via_gas(gas_url: str, secret: str, tab: int, cmd: dict, timeout: float) -> dict:
+def send_via_gas(gas_url: str, secret: str, tab: int, cmd: dict, timeout: float, cmd_id: str = "") -> dict:
     chan = derive_topic(secret, "gas", 0)
-    cmd_id = uuid.uuid4().hex[:12]
+    cmd_id = cmd_id or uuid.uuid4().hex[:12]
     cmd = dict(cmd)
     cmd["id"] = cmd_id
     cmd["ts"] = int(time.time())
@@ -192,9 +192,9 @@ def send_via_gas(gas_url: str, secret: str, tab: int, cmd: dict, timeout: float)
             "enc": enc_cmd,
         })
         if not enq.get("ok"):
-            return {"ok": False, "error": f"GAS キュー登録エラー: {enq}"}
+            return {"ok": False, "transportError": True, "error": f"中継キュー登録エラー: {enq}"}
     except Exception as e:
-        return {"ok": False, "error": f"GAS 送信失敗: {e}"}
+        return {"ok": False, "transportError": True, "error": f"中継送信失敗: {e}"}
 
     deadline = time.time() + timeout
     poll_url = f"{gas_url}?op=get_result&chan={urllib.parse.quote(chan)}&id={urllib.parse.quote(cmd_id)}"
@@ -205,12 +205,13 @@ def send_via_gas(gas_url: str, secret: str, tab: int, cmd: dict, timeout: float)
                 env = decrypt_json(secret, r.get("enc", ""))
                 return env.get("result", {"ok": True})
         except Exception as e:
-            return {"ok": False, "error": f"GAS 結果取得失敗: {e}"}
+            return {"ok": False, "transportError": True, "error": f"中継結果取得失敗: {e}"}
         time.sleep(1.0)
 
     return {
         "ok": False,
-        "error": f"スマホ (tab {tab}) から {timeout} 秒以内に応答がありませんでした。パークのブリッジ設定（GAS URL・合言葉・常駐ON）を確認してください。",
+        "transportError": True,
+        "error": f"スマホ (tab {tab}) から {timeout} 秒以内に応答がありませんでした。パークのブリッジ設定（中継 URL・合言葉・常駐ON）を確認してください。",
     }
 
 
@@ -220,6 +221,34 @@ def gas_status(gas_url: str, secret: str) -> dict:
         return gas_get_json(f"{gas_url}?op=status&chan={urllib.parse.quote(chan)}", timeout=15.0)
     except Exception as e:
         return {"ok": False, "error": str(e)}
+
+
+def send_with_failover(channels: list, secret: str, tab: int, cmd: dict, timeout: float) -> dict:
+    """Send via GAS-protocol channels in priority order (Workers first, GAS second).
+
+    Retries on the next channel only when the first attempt hit a transport
+    problem (send failure / no answer), reusing the same command id: the phone
+    deduplicates by id and re-posts its cached result instead of executing
+    twice. Total wait is about 60s at most (or the caller's timeout when it is
+    larger, e.g. recipes, whose first attempt is never cut short).
+    """
+    if len(channels) == 1:
+        res = send_via_gas(channels[0], secret, tab, cmd, timeout=timeout)
+        res.pop("transportError", None)
+        return res
+    cmd_id = uuid.uuid4().hex[:12]
+    started = time.time()
+    first_timeout = timeout if cmd.get("action") == "run_recipe" else min(25.0, timeout)
+    first = send_via_gas(channels[0], secret, tab, cmd, timeout=first_timeout, cmd_id=cmd_id)
+    if first.get("ok") or not first.get("transportError"):
+        first.pop("transportError", None)
+        return first
+    remain = max(timeout, 60.0 - (time.time() - started))
+    second = send_via_gas(channels[1], secret, tab, cmd, timeout=remain, cmd_id=cmd_id)
+    second.pop("transportError", None)
+    if second.get("ok"):
+        second["failover"] = True
+    return second
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +364,7 @@ def main():
 
     p_init = sub.add_parser("init", help="Save GAS URL and generate (or keep) shared secret")
     p_init.add_argument("--gas-url", dest="init_gas_url", default="", help="Deployed Google Apps Script Web App URL")
+    p_init.add_argument("--workers-url", dest="init_workers_url", default="", help="Cloudflare Workers relay URL (GAS-compatible API); preferred over GAS when both are set")
     p_init.add_argument("--force", action="store_true", help="Regenerate a new secret")
 
     sub.add_parser("ping", help="Ping the target tab's In-App Browser")
@@ -346,11 +376,22 @@ def main():
 
     p_read = sub.add_parser("read", help="Read page text and indexed interactive elements")
     p_read.add_argument("--max-chars", type=int, default=8000)
+    p_read.add_argument("--mode", choices=["flat", "tree"], default="flat",
+                        help="tree: grouped outline (headings/forms) + element context")
 
     p_click = sub.add_parser("click", help="Click interactive element by index from `read`")
     p_click.add_argument("index", type=int)
     p_click.add_argument("--confirm", action="store_true")
     p_click.add_argument("--wait", type=int, default=1000)
+    p_click.add_argument("--expect", default="",
+                         help="Expected label of the indexed element; if it drifted, re-search by this label")
+
+    p_ctext = sub.add_parser("click-text", help="Click element found by its visible label text")
+    p_ctext.add_argument("text")
+    p_ctext.add_argument("--match", choices=["exact", "contains"], default="exact")
+    p_ctext.add_argument("--kind", choices=["any", "button", "link", "input"], default="any")
+    p_ctext.add_argument("--confirm", action="store_true")
+    p_ctext.add_argument("--wait", type=int, default=1000)
 
     p_csel = sub.add_parser("click-selector", help="Click element by CSS selector")
     p_csel.add_argument("selector")
@@ -362,6 +403,15 @@ def main():
     p_type.add_argument("text")
     p_type.add_argument("--submit", action="store_true")
     p_type.add_argument("--confirm", action="store_true")
+    p_type.add_argument("--expect", default="",
+                        help="Expected label/placeholder of the indexed input; re-search if it drifted")
+
+    p_ttext = sub.add_parser("type-text", help="Type into an input found by its label text")
+    p_ttext.add_argument("find", help="Label / placeholder text of the input to find")
+    p_ttext.add_argument("text", help="Text to type")
+    p_ttext.add_argument("--match", choices=["exact", "contains"], default="exact")
+    p_ttext.add_argument("--submit", action="store_true")
+    p_ttext.add_argument("--confirm", action="store_true")
 
     p_scroll = sub.add_parser("scroll", help="Scroll vertically by dy pixels")
     p_scroll.add_argument("dy", type=int, nargs="?", default=600)
@@ -375,6 +425,9 @@ def main():
 
     p_eval = sub.add_parser("eval", help="Evaluate JS (requires opt-in in house settings)")
     p_eval.add_argument("js")
+
+    p_recipe = sub.add_parser("recipe", help="Run a JSON recipe file in ONE bridge round trip (steps use bridge action names)")
+    p_recipe.add_argument("file", help='Recipe JSON: {"steps":[{...}, ...], "stopOnError": true} or a bare steps array')
 
     args = p.parse_args()
     saved = load_saved_config()
@@ -392,16 +445,29 @@ def main():
             sec = candidate
         elif args.force or not sec:
             sec = "house-" + secrets.token_urlsafe(18)
-        relay_url = (args.init_gas_url or args.relay or saved.get("relayUrl", "")).strip().rstrip("/")
-        cfg = {"secret": sec, "relayUrl": relay_url}
+        prev_relay = saved.get("relayUrl", "")
+        gas_url = (args.init_gas_url or saved.get("gasUrl", "")
+                   or (prev_relay if is_gas_url(prev_relay) else "")).strip().rstrip("/")
+        workers_url = (args.init_workers_url or saved.get("workersUrl", "")).strip().rstrip("/")
+        if args.relay and not args.init_gas_url and not args.init_workers_url:
+            relay_url = args.relay.strip().rstrip("/")
+        else:
+            relay_url = workers_url or gas_url or prev_relay
+        cfg = {"secret": sec, "relayUrl": relay_url, "gasUrl": gas_url, "workersUrl": workers_url}
         save_config(cfg)
+        mode = ("workers-main+gas-sub" if (workers_url and gas_url) else
+                "workers-e2ee" if workers_url else
+                "google-apps-script-e2ee" if gas_url else
+                ("custom-relay" if relay_url else "ntfy-e2ee"))
         print(json.dumps({
             "ok": True,
-            "mode": "google-apps-script-e2ee" if is_gas_url(relay_url) else ("custom-relay" if relay_url else "ntfy-e2ee"),
+            "mode": mode,
             "relayUrl": relay_url,
+            "gasUrl": gas_url,
+            "workersUrl": workers_url,
             "secret": sec,
             "configFile": config_path(),
-            "nextStep": "スマホの「パーク」右下 ⋮ → 自動操作ブリッジ設定で、合言葉と中継 URL を入力して ON にしてください。"
+            "nextStep": "スマホの「パーク」右下 ⋮ → 自動操作ブリッジ設定で、合言葉と GAS URL / Workers URL を入力して ON にしてください。"
         }, ensure_ascii=False, indent=2))
         return
 
@@ -412,12 +478,36 @@ def main():
 
     relay_url = (args.relay or os.environ.get("HOUSE_RELAY_URL", "") or saved.get("relayUrl", "")).strip().rstrip("/")
 
-    use_gas = args.force_gas or is_gas_url(relay_url)
+    # GAS-protocol channels (v2.7.0): Workers is the primary, GAS the failover.
+    explicit_relay = (args.relay or os.environ.get("HOUSE_RELAY_URL", "") or "").strip().rstrip("/")
+    channels = []
+    if explicit_relay:
+        if is_gas_url(explicit_relay) or ".workers.dev" in explicit_relay:
+            channels = [explicit_relay]
+    else:
+        w_url = (saved.get("workersUrl", "") or "").strip().rstrip("/")
+        g_url = (saved.get("gasUrl", "") or "").strip().rstrip("/")
+        if not g_url and is_gas_url(relay_url):
+            g_url = relay_url
+        if w_url:
+            channels.append(w_url)
+        if g_url and g_url not in channels:
+            channels.append(g_url)
+    if args.force_gas:
+        g_only = (saved.get("gasUrl", "") or (relay_url if is_gas_url(relay_url) else "")).strip().rstrip("/")
+        if g_only:
+            channels = [g_only]
+
+    use_gas = bool(channels) or args.force_gas or is_gas_url(relay_url)
     use_custom = bool(relay_url and not use_gas and relay_url != DEFAULT_NTFY_BASE)
 
     if args.cmd == "status":
-        if use_gas:
-            res = gas_status(relay_url, secret)
+        if channels:
+            res = {"ok": False, "error": "no channel answered"}
+            for ch_url in channels:
+                res = gas_status(ch_url, secret)
+                if res.get("ok"):
+                    break
         elif use_custom:
             res = api_request_custom(relay_url, "/status", secret)
         else:
@@ -433,13 +523,17 @@ def main():
     elif args.cmd == "open":
         cmd_obj.update({"action": "open", "url": args.url, "waitMs": args.wait})
     elif args.cmd == "read":
-        cmd_obj.update({"action": "read", "maxChars": args.max_chars})
+        cmd_obj.update({"action": "read", "maxChars": args.max_chars, "mode": args.mode})
     elif args.cmd == "click":
-        cmd_obj.update({"action": "click_index", "index": args.index, "confirm": args.confirm, "waitMs": args.wait})
+        cmd_obj.update({"action": "click_index", "index": args.index, "confirm": args.confirm, "waitMs": args.wait, "expect": args.expect})
+    elif args.cmd == "click-text":
+        cmd_obj.update({"action": "click_text", "text": args.text, "match": args.match, "kind": args.kind, "confirm": args.confirm, "waitMs": args.wait})
     elif args.cmd == "click-selector":
         cmd_obj.update({"action": "click_selector", "selector": args.selector, "confirm": args.confirm, "waitMs": args.wait})
     elif args.cmd == "type":
-        cmd_obj.update({"action": "type_index", "index": args.index, "text": args.text, "submit": args.submit, "confirm": args.confirm})
+        cmd_obj.update({"action": "type_index", "index": args.index, "text": args.text, "submit": args.submit, "confirm": args.confirm, "expect": args.expect})
+    elif args.cmd == "type-text":
+        cmd_obj.update({"action": "type_text", "text": args.find, "value": args.text, "match": args.match, "submit": args.submit, "confirm": args.confirm})
     elif args.cmd == "scroll":
         cmd_obj.update({"action": "scroll", "dy": args.dy})
     elif args.cmd in ("back", "forward", "reload"):
@@ -448,16 +542,40 @@ def main():
         cmd_obj.update({"action": "wait", "ms": args.ms})
     elif args.cmd == "eval":
         cmd_obj.update({"action": "eval", "js": args.js})
+    elif args.cmd == "recipe":
+        try:
+            with open(args.file, encoding="utf-8") as fh:
+                recipe_data = json.load(fh)
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"レシピファイルを読み込めません: {exc}"}, ensure_ascii=False, indent=2))
+            sys.exit(2)
+        if isinstance(recipe_data, list):
+            recipe_steps, recipe_stop = recipe_data, True
+        elif isinstance(recipe_data, dict):
+            recipe_steps = recipe_data.get("steps", [])
+            recipe_stop = bool(recipe_data.get("stopOnError", True))
+        else:
+            recipe_steps, recipe_stop = [], True
+        if not isinstance(recipe_steps, list) or not recipe_steps:
+            print(json.dumps({"ok": False, "error": "レシピの steps が空です"}, ensure_ascii=False, indent=2))
+            sys.exit(2)
+        if len(recipe_steps) > 20:
+            print(json.dumps({"ok": False, "error": "レシピの steps は最大20件です"}, ensure_ascii=False, indent=2))
+            sys.exit(2)
+        cmd_obj.update({"action": "run_recipe", "steps": recipe_steps, "stopOnError": recipe_stop})
 
-    if use_gas:
-        res = send_via_gas(relay_url, secret, args.tab, cmd_obj, timeout=args.timeout)
+    send_timeout = max(args.timeout, 240.0) if args.cmd == "recipe" else args.timeout
+    if channels:
+        res = send_with_failover(channels, secret, args.tab, cmd_obj, timeout=send_timeout)
+    elif use_gas:
+        res = send_via_gas(relay_url, secret, args.tab, cmd_obj, timeout=send_timeout)
     elif use_custom:
         payload = dict(cmd_obj)
         payload["tab"] = args.tab
-        payload["timeout"] = args.timeout
-        res = api_request_custom(relay_url, "/cmd", secret, payload=payload, timeout=args.timeout + 10.0)
+        payload["timeout"] = send_timeout
+        res = api_request_custom(relay_url, "/cmd", secret, payload=payload, timeout=send_timeout + 10.0)
     else:
-        res = send_via_ntfy(args.ntfy_base, secret, args.tab, cmd_obj, timeout=args.timeout)
+        res = send_via_ntfy(args.ntfy_base, secret, args.tab, cmd_obj, timeout=send_timeout)
 
     print(json.dumps(res, ensure_ascii=False, indent=2))
     if not res.get("ok", False):

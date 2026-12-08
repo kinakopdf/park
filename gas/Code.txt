@@ -23,7 +23,7 @@ function doGet(e) {
     var chan = sanitizeKey(p.chan);
 
     if (op === "health") {
-      return jsonOut({ ok: true, service: "house-gas-relay", version: "2.4.2" });
+      return jsonOut({ ok: true, service: "house-gas-relay", version: "2.7.0" });
     }
     if (!chan) {
       return jsonOut({ ok: false, error: "missing chan" });

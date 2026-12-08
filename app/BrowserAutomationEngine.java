@@ -15,15 +15,105 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Executes structured browser automation commands on a tab's In-App Browser WebView
- * (open, read, click_index, click_selector, type_index, scroll, back, forward, reload, wait, eval).
+ * (open, read, click_index, click_selector, click_text, type_index, type_selector,
+ * type_text, scroll, back, forward, reload, wait, eval, run_recipe).
  *
  * Designed to work both when the screen is ON and when the screen is OFF inside
  * BaseKeepAliveService. Includes a built-in safety guard for destructive/purchase actions.
+ *
+ * v2.5.0 additions:
+ * - read supports mode="tree": a compact grouped outline (headings / forms /
+ *   interactive elements with context), and elements gain ctx/label/state fields.
+ * - click_text / type_text: find elements by visible label at action time
+ *   (robust against DOM drift that breaks index-based access).
+ * - click_index / type_index accept an "expect" label: if the indexed element
+ *   no longer matches, the engine re-searches by label before acting (self-healing).
  */
 public final class BrowserAutomationEngine {
 
     private static final long JS_TIMEOUT_MS = 12_000L;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+
+    /** Shared JS helpers: visibility, label resolution, context, state, text matching. */
+    private static final String JS_HELPERS =
+            "function __vis(el){var s=window.getComputedStyle(el);return !!(s&&s.display!=='none'&&s.visibility!=='hidden');}"
+            + "function __norm(s){return (s||'').trim().replace(/\\s+/g,' ');}"
+            + "function __lbl(el){"
+            + "  var t='';"
+            + "  if(el.tagName==='INPUT'&&(el.type==='submit'||el.type==='button'||el.type==='reset')) t=el.value||'';"
+            + "  if(el.tagName==='SELECT'&&!t){ var lb2=(el.labels&&el.labels.length)?(el.labels[0].innerText||''):''; var so3=(el.options&&el.selectedIndex>=0)?el.options[el.selectedIndex]:null; t=lb2||el.getAttribute('aria-label')||(so3?so3.text:'')||''; }"
+            + "  if(!t&&el.tagName!=='SELECT') t=el.innerText||'';"
+            + "  if(!t&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA'||el.tagName==='SELECT')) t=(el.labels&&el.labels.length)?(el.labels[0].innerText||''):'';"
+            + "  if(!t) t=el.getAttribute('aria-label')||'';"
+            + "  if(!t) t=el.getAttribute('placeholder')||'';"
+            + "  if(!t&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')) t=el.value||'';"
+            + "  if(!t) t=el.title||'';"
+            + "  t=__norm(t); if(t.length>80) t=t.slice(0,80); return t;"
+            + "}"
+            + "function __formCtx(el){"
+            + "  var f=el.form||(el.closest?el.closest('form'):null);"
+            + "  if(!f) return '';"
+            + "  var nm=f.getAttribute('name')||f.id||'';"
+            + "  if(nm) return 'form:'+nm;"
+            + "  var lg=f.querySelector('legend'); if(lg&&__norm(lg.innerText)) return 'form:'+__norm(lg.innerText).slice(0,40);"
+            + "  var sb=f.querySelector('input[type=submit],button'); if(sb){var st=__lbl(sb); if(st) return 'form:'+st;}"
+            + "  return 'form';"
+            + "}"
+            + "function __headCtx(el){"
+            + "  var hs=document.querySelectorAll('h1,h2,h3'); var best='';"
+            + "  for(var i=0;i<hs.length;i++){ if(hs[i].compareDocumentPosition(el)&4){ var ht=__norm(hs[i].innerText); if(ht) best=ht; } }"
+            + "  if(best.length>60) best=best.slice(0,60); return best;"
+            + "}"
+            + "function __ctx(el){ var fc=__formCtx(el); if(fc) return fc; return __headCtx(el); }"
+            + "function __kindOk(el,kind){"
+            + "  if(!kind||kind==='any') return true;"
+            + "  var tg=el.tagName;"
+            + "  if(kind==='button') return tg==='BUTTON'||el.getAttribute('role')==='button'||(tg==='INPUT'&&/^(submit|button|reset|image)$/.test(el.type));"
+            + "  if(kind==='link') return tg==='A'||el.getAttribute('role')==='link';"
+            + "  if(kind==='input'){ if(tg==='TEXTAREA'||tg==='SELECT') return true; if(tg!=='INPUT') return false; return !/^(submit|button|reset|image|checkbox|radio|file|hidden)$/.test(el.type); }"
+            + "  return true;"
+            + "}"
+            + "function __match(text,kind){"
+            + "  var nodes=document.querySelectorAll('a,button,input,textarea,select,[role=button],[role=link],label');"
+            + "  var seen=[]; var strong=[]; var weak=[];"
+            + "  for(var i=0;i<nodes.length;i++){"
+            + "    var n=nodes[i]; var el=n;"
+            + "    if(n.tagName==='LABEL'){ el=n.control||(n.htmlFor?document.getElementById(n.htmlFor):null); if(!el) continue; }"
+            + "    if(!__vis(el)) continue;"
+            + "    if(!__kindOk(el,kind)) continue;"
+            + "    if(seen.indexOf(el)>=0) continue; seen.push(el);"
+            + "    var lbl=__lbl(el); if(!lbl) continue;"
+            + "    if(lbl===text) strong.push(el); else if(lbl.indexOf(text)>=0) weak.push(el);"
+            + "  }"
+            + "  return {strong:strong, weak:weak};"
+            + "}";
+
+    /** JS body that clicks the element in variable `el` (danger guard included). Expects `confirm` and `healed` vars. */
+    private static final String JS_CLICK_BODY =
+            "var lbl=__lbl(el);"
+            + "var danger=/(購入|注文確定|決済|支払|送信|削除|退会|解約|purchase|checkout|place order|buy now|delete account)/i;"
+            + "if(!confirm && danger.test(lbl)){"
+            + "  return JSON.stringify({ok:false, needsConfirmation:true, elementText:lbl, "
+            + "    error:'危険操作ガードにより停止しました。実行するには --confirm (confirm=true) を指定してください'});"
+            + "}"
+            + "if(el.scrollIntoView) el.scrollIntoView({block:'center'});"
+            + "el.click();"
+            + "return JSON.stringify({ok:true, clickedText:lbl, healed:!!healed, url:location.href});";
+
+    /** JS body that types into the element in variable `el`. Expects `val`, `doSubmit`, `confirm` vars. */
+    private static final String JS_TYPE_BODY =
+            "if(el.scrollIntoView) el.scrollIntoView({block:'center'});"
+            + "el.focus();"
+            + "var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;"
+            + "var desc=Object.getOwnPropertyDescriptor(proto,'value');"
+            + "if(desc && desc.set){ desc.set.call(el, val); } else { el.value=val; }"
+            + "el.dispatchEvent(new Event('input',{bubbles:true}));"
+            + "el.dispatchEvent(new Event('change',{bubbles:true}));"
+            + "if(doSubmit){"
+            + "  if(!confirm){ return JSON.stringify({ok:false, needsConfirmation:true, error:'フォーム送信には confirm=true が必要です'}); }"
+            + "  if(el.form){ el.form.submit(); } else { el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,bubbles:true})); }"
+            + "}"
+            + "return JSON.stringify({ok:true, url:location.href});";
 
     private BrowserAutomationEngine() {}
 
@@ -37,37 +127,146 @@ public final class BrowserAutomationEngine {
             if (wv == null) {
                 return err("browserWebView が初期化されていません");
             }
-            switch (action) {
-                case "open":
-                    return handleOpen(holder, wv, cmd);
-                case "read":
-                    return handleRead(wv, cmd);
-                case "click_index":
-                    return handleClick(wv, cmd, true);
-                case "click_selector":
-                    return handleClick(wv, cmd, false);
-                case "type_index":
-                    return handleType(wv, cmd, true);
-                case "type_selector":
-                    return handleType(wv, cmd, false);
-                case "scroll":
-                    return handleScroll(wv, cmd);
-                case "back":
-                    return handleNav(wv, "back");
-                case "forward":
-                    return handleNav(wv, "forward");
-                case "reload":
-                    return handleNav(wv, "reload");
-                case "wait":
-                    return handleWait(wv, cmd);
-                case "eval":
-                    return handleEval(wv, cfg, cmd);
-                default:
-                    return err("未対応の action です: " + action);
-            }
+            return dispatch(holder, wv, cfg, cmd);
         } catch (Exception e) {
             return err("実行例外: " + e.getMessage());
         }
+    }
+
+    private static JSONObject dispatch(TabWebViewHolder holder, WebView wv, BridgeConfig cfg, JSONObject cmd)
+            throws Exception {
+        String action = cmd.optString("action", "").trim();
+        switch (action) {
+            case "open":
+                return handleOpen(holder, wv, cmd);
+            case "read":
+                return handleRead(wv, cmd);
+            case "click_index":
+                return handleClick(wv, cmd, true);
+            case "click_selector":
+                return handleClick(wv, cmd, false);
+            case "click_text":
+                return handleClickText(wv, cmd);
+            case "type_index":
+                return handleType(wv, cmd, true);
+            case "type_selector":
+                return handleType(wv, cmd, false);
+            case "type_text":
+                return handleTypeText(wv, cmd);
+            case "scroll":
+                return handleScroll(wv, cmd);
+            case "back":
+                return handleNav(wv, "back");
+            case "forward":
+                return handleNav(wv, "forward");
+            case "reload":
+                return handleNav(wv, "reload");
+            case "wait":
+                return handleWait(wv, cmd);
+            case "eval":
+                return handleEval(wv, cfg, cmd);
+            case "run_recipe":
+                return handleRecipe(holder, wv, cfg, cmd);
+            default:
+                return err("未対応の action です: " + action);
+        }
+    }
+
+    /**
+     * Runs a batch of steps inside the phone in one bridge round trip.
+     * Each step is a normal command object; a step may carry "expectText",
+     * which must appear in the page text before that step runs.
+     * eval / ping / nested run_recipe are not allowed inside recipes.
+     * Total recipe time is capped at 150 seconds.
+     */
+    private static JSONObject handleRecipe(TabWebViewHolder holder, WebView wv, BridgeConfig cfg, JSONObject cmd)
+            throws Exception {
+        JSONArray steps = cmd.optJSONArray("steps");
+        if (steps == null || steps.length() == 0) {
+            return err("steps が空です");
+        }
+        if (steps.length() > 20) {
+            return err("steps は最大20件です");
+        }
+        boolean stopOnError = cmd.optBoolean("stopOnError", true);
+        long started = System.currentTimeMillis();
+        JSONArray summaries = new JSONArray();
+        JSONObject lastRead = null;
+        int failedAt = -1;
+        for (int i = 0; i < steps.length(); i++) {
+            JSONObject step = steps.optJSONObject(i);
+            String act = step != null ? step.optString("action", "") : "";
+            JSONObject s = new JSONObject();
+            s.put("step", i);
+            s.put("action", act);
+            if (System.currentTimeMillis() - started > 150_000L) {
+                s.put("ok", false);
+                s.put("error", "レシピ全体の時間上限（150秒）に達したため中止しました");
+                summaries.put(s);
+                failedAt = i;
+                break;
+            }
+            if (step == null || act.isEmpty() || "run_recipe".equals(act) || "eval".equals(act) || "ping".equals(act)) {
+                s.put("ok", false);
+                s.put("error", "レシピ内で使えない action です: " + act);
+                summaries.put(s);
+                failedAt = i;
+                if (stopOnError) break;
+                continue;
+            }
+            String expectText = step.optString("expectText", "");
+            if (!expectText.isEmpty() && !pageTextContains(wv, expectText)) {
+                s.put("ok", false);
+                s.put("error", "expectText がページ内に見つかりません: " + expectText);
+                summaries.put(s);
+                failedAt = i;
+                if (stopOnError) break;
+                continue;
+            }
+            JSONObject r = dispatch(holder, wv, cfg, step);
+            boolean ok = r.optBoolean("ok", false);
+            s.put("ok", ok);
+            if (r.has("url")) s.put("url", r.optString("url", ""));
+            if (r.has("clickedText")) s.put("clickedText", r.optString("clickedText", ""));
+            if (r.has("error")) s.put("error", r.optString("error", ""));
+            if (r.has("needsConfirmation")) s.put("needsConfirmation", true);
+            if (r.has("ambiguous")) {
+                s.put("ambiguous", true);
+                if (r.has("candidates")) s.put("candidates", r.getJSONArray("candidates"));
+            }
+            summaries.put(s);
+            if ("read".equals(act) && ok) {
+                lastRead = r;
+            }
+            if (!ok) {
+                failedAt = i;
+                if (stopOnError) break;
+            }
+        }
+        JSONObject out = new JSONObject();
+        out.put("ok", failedAt < 0);
+        out.put("steps", summaries);
+        if (failedAt >= 0) {
+            out.put("failedAt", failedAt);
+        }
+        JSONObject latest = getUrlAndTitle(wv);
+        out.put("url", latest.optString("url", ""));
+        out.put("title", latest.optString("title", ""));
+        if (lastRead != null) {
+            out.put("text", lastRead.optString("text", ""));
+            if (lastRead.has("elements")) out.put("elements", lastRead.getJSONArray("elements"));
+            if (lastRead.has("outline")) out.put("outline", lastRead.optString("outline", ""));
+        }
+        return out;
+    }
+
+    private static boolean pageTextContains(WebView wv, String needle) throws Exception {
+        String js = "(function(){"
+                + "var t=(document.body&&document.body.innerText)?document.body.innerText:'';"
+                + "return JSON.stringify({ok:true, found:t.indexOf(" + JSONObject.quote(needle) + ")>=0});"
+                + "})()";
+        JSONObject r = evalJsonObject(wv, js);
+        return r.optBoolean("found", false);
     }
 
     private static JSONObject handlePing(final TabWebViewHolder holder) throws Exception {
@@ -111,8 +310,11 @@ public final class BrowserAutomationEngine {
 
     private static JSONObject handleRead(WebView wv, JSONObject cmd) throws Exception {
         int maxChars = Math.max(500, Math.min(30_000, cmd.optInt("maxChars", 8000)));
+        String mode = cmd.optString("mode", "flat").trim();
         String js = "(function(){"
+                + JS_HELPERS
                 + "var maxChars=" + maxChars + ";"
+                + "var mode=" + JSONObject.quote(mode) + ";"
                 + "var text=(document.body && document.body.innerText) ? document.body.innerText.trim() : '';"
                 + "if(text.length>maxChars) text=text.slice(0,maxChars)+'\\n...(truncated)';"
                 + "var nodes=document.querySelectorAll('a,button,input,textarea,select,[role=button],[role=link]');"
@@ -120,21 +322,56 @@ public final class BrowserAutomationEngine {
                 + "var idx=0;"
                 + "for(var i=0;i<nodes.length && idx<80;i++){"
                 + "  var el=nodes[i];"
-                + "  var style=window.getComputedStyle(el);"
-                + "  if(style && (style.display==='none'||style.visibility==='hidden')) continue;"
+                + "  if(!__vis(el)) continue;"
                 + "  el.setAttribute('data-house-idx', String(idx));"
-                + "  var lbl=(el.innerText||el.value||el.getAttribute('aria-label')||el.getAttribute('placeholder')||'').trim().replace(/\\s+/g,' ');"
-                + "  if(lbl.length>80) lbl=lbl.slice(0,80);"
-                + "  els.push({index:idx, tag:el.tagName.toLowerCase(), type:el.type||'', text:lbl, href:el.href||''});"
+                + "  var o={index:idx, tag:el.tagName.toLowerCase(), type:el.type||'', text:__lbl(el), href:el.href||''};"
+                + "  var cx=__ctx(el); if(cx) o.ctx=cx;"
+                + "  if(el.disabled) o.disabled=true;"
+                + "  if(el.tagName==='INPUT'&&(el.type==='checkbox'||el.type==='radio')&&el.checked) o.checked=true;"
+                + "  if(el.tagName==='SELECT'){ var so=(el.options&&el.selectedIndex>=0)?el.options[el.selectedIndex]:null; if(so) o.selected=__norm(so.text).slice(0,40); }"
+                + "  if((el.tagName==='INPUT'&&el.type!=='password'&&el.type!=='hidden')||el.tagName==='TEXTAREA'){ var v=__norm(el.value||''); if(v && v!==o.text) o.value=v.slice(0,40); }"
+                + "  els.push(o);"
                 + "  idx++;"
                 + "}"
-                + "return JSON.stringify({ok:true, url:location.href, title:document.title||'', text:text, elements:els});"
+                + "var outline='';"
+                + "if(mode==='tree'){"
+                + "  var all=document.querySelectorAll('h1,h2,h3,a,button,input,textarea,select,[role=button],[role=link]');"
+                + "  var lines=[]; var curGroup='\\u0001';"
+                + "  for(var j=0;j<all.length;j++){"
+                + "    var n=all[j];"
+                + "    if(/^H[123]$/.test(n.tagName)){"
+                + "      if(!__vis(n)) continue;"
+                + "      var ht=__norm(n.innerText); if(!ht) continue;"
+                + "      var lv=parseInt(n.tagName.charAt(1),10);"
+                + "      var ind=''; for(var k=1;k<lv;k++) ind+='  ';"
+                + "      lines.push(ind+'- heading \"'+ht.slice(0,60)+'\" [h'+lv+']');"
+                + "      continue;"
+                + "    }"
+                + "    if(!__vis(n)) continue;"
+                + "    var ix=n.getAttribute('data-house-idx'); if(ix===null) continue;"
+                + "    var g=__ctx(n);"
+                + "    if(g!==curGroup){ if(g.indexOf('form:')===0) lines.push('- form \"'+g.slice(5)+'\"'); curGroup=g; }"
+                + "    var role=n.tagName==='A'?'link':(n.tagName==='BUTTON'?'button':(n.tagName==='SELECT'?'select':((n.tagName==='TEXTAREA'||n.tagName==='INPUT')?'input':(n.getAttribute('role')||'element'))));"
+                + "    var line='  - '+role+' \"'+__lbl(n)+'\" [ref='+ix+']';"
+                + "    if(n.disabled) line+=' (disabled)';"
+                + "    if(n.tagName==='INPUT'&&(n.type==='checkbox'||n.type==='radio')&&n.checked) line+=' (checked)';"
+                + "    if(n.tagName==='SELECT'){ var so2=(n.options&&n.selectedIndex>=0)?n.options[n.selectedIndex]:null; if(so2) line+=' = \"'+__norm(so2.text).slice(0,40)+'\"'; }"
+                + "    else if((n.tagName==='INPUT'&&n.type!=='password'&&n.type!=='hidden')||n.tagName==='TEXTAREA'){ var v2=__norm(n.value||''); if(v2 && v2!==__lbl(n)) line+=' = \"'+v2.slice(0,40)+'\"'; }"
+                + "    lines.push(line);"
+                + "  }"
+                + "  outline=lines.join('\\n');"
+                + "  if(outline.length>12000) outline=outline.slice(0,12000)+'\\n...(outline truncated)';"
+                + "}"
+                + "var res={ok:true, url:location.href, title:document.title||'', text:text, elements:els};"
+                + "if(mode==='tree') res.outline=outline;"
+                + "return JSON.stringify(res);"
                 + "})()";
         return evalJsonObject(wv, js);
     }
 
     private static JSONObject handleClick(WebView wv, JSONObject cmd, boolean byIndex) throws Exception {
         boolean confirm = cmd.optBoolean("confirm", false);
+        String expect = byIndex ? cmd.optString("expect", "").trim() : "";
         String selector = byIndex
                 ? "[data-house-idx=\"" + cmd.optInt("index", -1) + "\"]"
                 : cmd.optString("selector", "");
@@ -142,21 +379,64 @@ public final class BrowserAutomationEngine {
             return err("index または selector が必要です");
         }
         String js = "(function(){"
+                + JS_HELPERS
                 + "var sel=" + JSONObject.quote(selector) + ";"
                 + "var confirm=" + (confirm ? "true" : "false") + ";"
+                + "var expect=" + JSONObject.quote(expect) + ";"
                 + "var el=document.querySelector(sel);"
-                + "if(!el) return JSON.stringify({ok:false, error:'要素が見つかりません: '+sel});"
-                + "var lbl=(el.innerText||el.value||el.getAttribute('aria-label')||'').trim();"
-                + "var danger=/(購入|注文確定|決済|支払|送信|削除|退会|解約|purchase|checkout|place order|buy now|delete account)/i;"
-                + "if(!confirm && danger.test(lbl)){"
-                + "  return JSON.stringify({ok:false, needsConfirmation:true, elementText:lbl, "
-                + "    error:'危険操作ガードにより停止しました。実行するには --confirm (confirm=true) を指定してください'});"
+                + "var healed=false;"
+                + "if(expect){"
+                + "  var okLbl=!!el && __lbl(el).indexOf(expect)>=0;"
+                + "  if(!okLbl){"
+                + "    var m=__match(expect,'any');"
+                + "    var pool=m.strong.length?m.strong:m.weak;"
+                + "    if(pool.length===1){ el=pool[0]; healed=true; }"
+                + "    else if(!el){ return JSON.stringify({ok:false, error:'要素が見つかりません（番号・期待ラベルとも）: '+sel+' / '+expect}); }"
+                + "    else { return JSON.stringify({ok:false, error:'番号の要素が想定と違います', actualText:__lbl(el), expected:expect}); }"
+                + "  }"
                 + "}"
-                + "if(el.scrollIntoView) el.scrollIntoView({block:'center'});"
-                + "el.click();"
-                + "return JSON.stringify({ok:true, clickedText:lbl, url:location.href});"
+                + "if(!el) return JSON.stringify({ok:false, error:'要素が見つかりません: '+sel});"
+                + JS_CLICK_BODY
                 + "})()";
         JSONObject res = evalJsonObject(wv, js);
+        return afterClick(wv, cmd, res);
+    }
+
+    private static JSONObject handleClickText(WebView wv, JSONObject cmd) throws Exception {
+        String text = cmd.optString("text", "").trim();
+        if (text.isEmpty()) {
+            return err("text が必要です");
+        }
+        String match = cmd.optString("match", "exact").trim();
+        String kind = cmd.optString("kind", "any").trim();
+        boolean confirm = cmd.optBoolean("confirm", false);
+        String js = "(function(){"
+                + JS_HELPERS
+                + "var text=" + JSONObject.quote(text) + ";"
+                + "var matchMode=" + JSONObject.quote(match) + ";"
+                + "var kind=" + JSONObject.quote(kind) + ";"
+                + "var confirm=" + (confirm ? "true" : "false") + ";"
+                + "var healed=false;"
+                + "var m=__match(text,kind);"
+                + "var pool=m.strong.length?m.strong:(matchMode==='contains'?m.weak:[]);"
+                + "if(pool.length===0){"
+                + "  var hints=[]; for(var i=0;i<m.weak.length&&hints.length<5;i++) hints.push(__lbl(m.weak[i]));"
+                + "  return JSON.stringify({ok:false, error:'「'+text+'」が見つかりません', hints:hints});"
+                + "}"
+                + "if(pool.length>1){"
+                + "  var cands=[];"
+                + "  for(var j=0;j<pool.length;j++){ pool[j].setAttribute('data-house-idx', String(j));"
+                + "    var c={index:j, tag:pool[j].tagName.toLowerCase(), text:__lbl(pool[j])}; var cx=__ctx(pool[j]); if(cx) c.ctx=cx; cands.push(c); }"
+                + "  return JSON.stringify({ok:false, ambiguous:true, candidates:cands, error:'「'+text+'」の候補が'+pool.length+'件あります。ctx を見て click の番号で選び直してください'});"
+                + "}"
+                + "var el=pool[0];"
+                + JS_CLICK_BODY
+                + "})()";
+        JSONObject res = evalJsonObject(wv, js);
+        return afterClick(wv, cmd, res);
+    }
+
+    private static JSONObject afterClick(WebView wv, JSONObject cmd, JSONObject res) throws Exception {
         if (res.optBoolean("ok", false)) {
             long waitMs = Math.max(0L, Math.min(8_000L, cmd.optLong("waitMs", 1000L)));
             if (waitMs > 0) Thread.sleep(waitMs);
@@ -172,30 +452,66 @@ public final class BrowserAutomationEngine {
                 ? "[data-house-idx=\"" + cmd.optInt("index", -1) + "\"]"
                 : cmd.optString("selector", "");
         String text = cmd.optString("text", "");
+        String expect = byIndex ? cmd.optString("expect", "").trim() : "";
         boolean submit = cmd.optBoolean("submit", false);
         boolean confirm = cmd.optBoolean("confirm", false);
         if (selector.isEmpty()) {
             return err("index または selector が必要です");
         }
         String js = "(function(){"
+                + JS_HELPERS
                 + "var sel=" + JSONObject.quote(selector) + ";"
                 + "var val=" + JSONObject.quote(text) + ";"
                 + "var doSubmit=" + (submit ? "true" : "false") + ";"
                 + "var confirm=" + (confirm ? "true" : "false") + ";"
+                + "var expect=" + JSONObject.quote(expect) + ";"
                 + "var el=document.querySelector(sel);"
-                + "if(!el) return JSON.stringify({ok:false, error:'入力要素が見つかりません: '+sel});"
-                + "if(el.scrollIntoView) el.scrollIntoView({block:'center'});"
-                + "el.focus();"
-                + "var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;"
-                + "var desc=Object.getOwnPropertyDescriptor(proto,'value');"
-                + "if(desc && desc.set){ desc.set.call(el, val); } else { el.value=val; }"
-                + "el.dispatchEvent(new Event('input',{bubbles:true}));"
-                + "el.dispatchEvent(new Event('change',{bubbles:true}));"
-                + "if(doSubmit){"
-                + "  if(!confirm){ return JSON.stringify({ok:false, needsConfirmation:true, error:'フォーム送信には confirm=true が必要です'}); }"
-                + "  if(el.form){ el.form.submit(); } else { el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,bubbles:true})); }"
+                + "if(expect && el){"
+                + "  var ph=el.getAttribute('placeholder')||'';"
+                + "  var lb=(el.labels&&el.labels.length)?__norm(el.labels[0].innerText):'';"
+                + "  if(ph.indexOf(expect)<0 && lb.indexOf(expect)<0 && __lbl(el).indexOf(expect)<0){"
+                + "    var m=__match(expect,'input');"
+                + "    var pool=m.strong.length?m.strong:m.weak;"
+                + "    if(pool.length===1){ el=pool[0]; }"
+                + "    else { return JSON.stringify({ok:false, error:'番号の入力欄が想定と違います', expected:expect}); }"
+                + "  }"
                 + "}"
-                + "return JSON.stringify({ok:true, url:location.href});"
+                + "if(!el) return JSON.stringify({ok:false, error:'入力要素が見つかりません: '+sel});"
+                + JS_TYPE_BODY
+                + "})()";
+        return evalJsonObject(wv, js);
+    }
+
+    private static JSONObject handleTypeText(WebView wv, JSONObject cmd) throws Exception {
+        String find = cmd.optString("text", "").trim();
+        if (find.isEmpty()) {
+            return err("text（探すラベル）が必要です");
+        }
+        String value = cmd.optString("value", "");
+        String match = cmd.optString("match", "exact").trim();
+        boolean submit = cmd.optBoolean("submit", false);
+        boolean confirm = cmd.optBoolean("confirm", false);
+        String js = "(function(){"
+                + JS_HELPERS
+                + "var text=" + JSONObject.quote(find) + ";"
+                + "var val=" + JSONObject.quote(value) + ";"
+                + "var matchMode=" + JSONObject.quote(match) + ";"
+                + "var doSubmit=" + (submit ? "true" : "false") + ";"
+                + "var confirm=" + (confirm ? "true" : "false") + ";"
+                + "var m=__match(text,'input');"
+                + "var pool=m.strong.length?m.strong:(matchMode==='contains'?m.weak:[]);"
+                + "if(pool.length===0){"
+                + "  var hints=[]; for(var i=0;i<m.weak.length&&hints.length<5;i++) hints.push(__lbl(m.weak[i]));"
+                + "  return JSON.stringify({ok:false, error:'入力欄「'+text+'」が見つかりません', hints:hints});"
+                + "}"
+                + "if(pool.length>1){"
+                + "  var cands=[];"
+                + "  for(var j=0;j<pool.length;j++){ pool[j].setAttribute('data-house-idx', String(j));"
+                + "    var c={index:j, tag:pool[j].tagName.toLowerCase(), text:__lbl(pool[j])}; var cx=__ctx(pool[j]); if(cx) c.ctx=cx; cands.push(c); }"
+                + "  return JSON.stringify({ok:false, ambiguous:true, candidates:cands, error:'入力欄「'+text+'」の候補が'+pool.length+'件あります'});"
+                + "}"
+                + "var el=pool[0];"
+                + JS_TYPE_BODY
                 + "})()";
         return evalJsonObject(wv, js);
     }

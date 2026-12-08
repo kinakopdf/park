@@ -1,7 +1,7 @@
-# パーク v2.4.2（ブリッジ版）ビルド＆セットアップ手順書（Muse 向け）
+# パーク v2.7.0（ブリッジ版）ビルド＆セットアップ手順書（Muse 向け）
 
 この文書は、ユーザーの Muse が読んで、そのまま実行するための手順書です。
-ユーザーが「このキットで『パーク v2.4.2』をビルドしてセットアップして」と頼んだら、以下を順に実行してください。
+ユーザーが「このキットで『パーク v2.7.0』をビルドしてセットアップして」と頼んだら、以下を順に実行してください。
 この文書だけで完結するよう書かれています。分からない点は推測で進めず、ユーザーに確認してください。
 
 ## これは何か
@@ -9,12 +9,18 @@
 - 「パーク」は、muse.ai 専用の小さな Android ブラウザアプリです。
   タブが3つあり、タブごとに別の Muse アカウントで同時ログインできます
   （タブごとに別プロセス＋ WebView のデータ領域を分離しているため混ざりません）。
-- v2.4.2 は、これに「自動操作ブリッジ」を組み合わせた版です（v2.4 の不具合修正＋安全性強化版）。
+- v2.7.0 は、これに「自動操作ブリッジ」を組み合わせた版です。
   Muse が、ユーザーのスマホの中のタブ内ブラウザを外から操作できます
   （ページを開く・読む・押す・入力する等）。結果は道具の結果として返るので、
   チャット本文に読み取った内容がベタ貼りされることはありません。
 - 中継には、ユーザー自身の Google アカウントで作る **Google Apps Script（GAS）** を
   「伝言板」として使います。サーバー契約・サーバー代は不要で、URL は固定です。
+- v2.7.0 からは、**Cloudflare Workers（無料）をもう一つの伝言板として併用**できます。
+  両方を登録すると Workers がメイン（応答が速い）、GAS がサブ（60秒おきの見回り）になり、
+  片方の経路が詰まっても、もう片方へ自動で切り替わります。どちらか1つだけでも使えます。
+- ページの読み取りは、見出しやフォームで区切る「ツリー読み」も選べます。
+  ボタンや入力欄は、番号だけでなく表示文字でも指定でき、複数の操作を
+  まとめた「レシピ」を1回の往復で実行することもできます。
 - 通信の中身はすべて **ChaCha20 + HMAC-SHA256 でエンドツーエンド暗号化** されます。
   伝言板の管理人である Google にも中身は読めません。伝言板のメモは5分で自動消滅します。
 - Meta 公式アプリではありません。個人制作の非公式ツールです。
@@ -24,6 +30,7 @@
 - `app/` … アプリのソースコード一式（Java、Gradle 不使用、ビルドスクリプト付き）
 - `bridge/` … Muse 側の操作道具（`house_browser.py`）と、Muse へ渡す説明文（`MUSE_INSTRUCTIONS.md`）
 - `gas/` … 伝言板のコード（`Code.gs`。`Code.txt` は同じ内容のテキスト版で、スマホでコピーしやすい形です）
+- `cloudflare/` … もう一つの伝言板（Cloudflare Workers）のコード（`worker.js`、任意）
 
 ## 前提
 
@@ -60,7 +67,7 @@ chmod +x build.sh
   更新版を出すときは同じ鍵が必要なので、鍵ファイル（`app/personal.keystore` と
   `app/.keystore.pass`）はユーザーの環境に大切に保管してください。鍵を失うと更新を出せなくなります。
 - 成功すると `app/out/house.apk` ができます。ビルド末尾の `aapt2 dump badging` 出力で
-  `package: name='jp.kinako.house' versionCode='9' versionName='2.4.2'` と出れば正常です。
+  `package: name='jp.kinako.house' versionCode='13' versionName='2.7.0'` と出れば正常です。
 
 ### 4. ユーザーに渡してインストールしてもらう
 
@@ -97,8 +104,10 @@ python3 bridge/house_browser.py init --gas-url "https://script.google.com/macros
   使いたいタブを開いて次を設定してもらってください。
   - 「自動操作ブリッジ設定」を開く
   - 「自動操作ブリッジを有効化」を ON
-  - 「合言葉 / トークン」に合言葉、「中継 URL」に GAS の URL を貼り付けて **保存**
+  - 「合言葉 / トークン」に合言葉、「GAS の URL」に GAS の URL を貼り付けて **保存**
   - 状態が「待機中（Apps Script 接続OK）」になれば成功です
+  - 設定画面の「現在の経路」が、登録した URL によって自動で決まります
+    （例：メイン：Workers / サブ：Apps Script）
   - あわせて、そのタブのメニューから「バッテリー最適化を除外（Doze対策）」も設定してもらってください
 
 ### 7. 疎通確認
@@ -113,6 +122,27 @@ python3 bridge/house_browser.py --tab 1 read
 - `status` で対象タブが `online: true`、`ping` で `{"ok": true, ...}`、
   `open`→`read` でページ本文が返れば開通完了です。
 
+### 8.（任意）もう一つの伝言板（Cloudflare Workers）を用意する
+
+GAS の経路が詰まったときの予備として、Cloudflare Workers（無料）も登録できます。
+ユーザーに Cloudflare のアカウントを作ってもらい（無料・カード不要）、次を行います。
+
+1. Cloudflare のダッシュボードで、KV の名前空間（例：`park-relay`）を作成する
+2. Worker を作成し、同梱の `cloudflare/worker.js` の内容に差し替えてデプロイする
+3. その Worker の設定で、変数名 **`PARK_KV`** に、手順1の KV 名前空間を紐付ける
+4. 発行された URL（`https://<名前>.<サブドメイン>.workers.dev`）を控える
+
+```bash
+# Workers の URL も登録する（合言葉と GAS URL はそのまま保持されます）
+python3 bridge/house_browser.py init --workers-url "https://<名前>.<サブドメイン>.workers.dev"
+```
+
+- スマホ側では、同じタブのブリッジ設定で「Workers の URL」にもその URL を貼って保存してください。
+- 両方登録されると、Workers がメイン・GAS がサブに自動でなります。
+  `status` は Workers から優先して答え、`ping` が速く返れば Workers 経由です。
+- Workers の無料枠では、KV への書き込み回数に1日の上限（1,000回）があります。
+  worker.js は在席の書き込みを間引いて、この枠に収まるよう作ってあります。
+
 ## 日常の使い方（Muse が実行）
 
 ```bash
@@ -122,9 +152,21 @@ python3 bridge/house_browser.py --tab 1 open "https://example.com"
 python3 bridge/house_browser.py --tab 1 read                # 本文＋操作できる要素の一覧（番号付き）
 python3 bridge/house_browser.py --tab 1 click 5             # read の番号で押す
 python3 bridge/house_browser.py --tab 1 type 2 "検索キーワード"
+python3 bridge/house_browser.py --tab 1 click-text "検索"    # 表示文字で押す
+python3 bridge/house_browser.py --tab 1 type-text "名前" "山田"  # 表示文字で入力先を探す
+python3 bridge/house_browser.py --tab 1 read --mode tree    # 見出し・フォームで区切った読み取り
 python3 bridge/house_browser.py --tab 1 scroll 600
 python3 bridge/house_browser.py --tab 1 back
+python3 bridge/house_browser.py --tab 1 recipe recipe.json  # 複数の操作を1往復で実行
 ```
+
+- `click-text` / `type-text` は、表示ラベルや placeholder などから要素をその場で探します。
+  同じ文字の候補が複数あるときは勝手に押さず、候補の一覧が返るので、番号で選び直してください。
+- `click` / `type` に `--expect "想定ラベル"` を付けると、番号の要素が想定と違う場合に
+  文字から探し直して自己修復します。
+- レシピは `{"steps":[...]}` の JSON です。各ステップは通常の操作（open/read/click_text/
+  type_text/scroll/back 等）で、最大20件まで。ステップに `expectText` を付けると、
+  実行前にページへその文字列が無ければ中止します。
 
 - 1つの操作には10〜20秒ほどかかります。気長に待ってください。
 - スマホを閉じている（画面オフ・アプリが裏側）状態でも、常駐サービスが生きていれば届きます。
@@ -140,6 +182,39 @@ python3 bridge/house_browser.py --tab 1 back
   ユーザーが該当タブの設定に貼る形が原則です。発行した Muse 以外は、
   そのタブを見たり操作したりできません。
 - もっと分けたい場合は、伝言板自体をタブごとに別々に作る（Google アカウントを分ける）こともできます。
+
+## v2.7.0 の変更点（v2.6.0 から）
+
+- **伝言板の二重化**：GAS と Cloudflare Workers の2経路を併用できます（手順8）。
+  Workers メイン（見回り1.5〜5秒）／GAS サブ（60秒見回り、受信後150秒だけ加速）。
+  結果は命令が届いた経路へ返ります。
+- CLI は Workers を優先し、通信エラーや無応答のときは同じ命令 ID のまま GAS へ
+  自動で送り直します。スマホ側は重複した命令を実行せず、直近の結果を再送します。
+- Workers 側の伝言板 `cloudflare/worker.js` は GAS 版と互換の API で、
+  状態は KV の1キーに集約し、在席の書き込みを約100秒に1回へ間引いて
+  無料枠（書き込み1,000回/日）に収めています。
+- CLI の送信にブラウザ風の User-Agent を付けるようになりました
+  （Cloudflare の自動アクセス対策で、プログラム既定の目印が弾かれるため）。
+
+## v2.6.0 の変更点（v2.5.1 から）
+
+- **レシピ（run_recipe）**：最大20ステップの操作列を1回の往復で実行できます。
+  `expectText` ガード、全体150秒上限、失敗時はその場で中止して経過を返します。
+  レシピ内では eval とレシピの入れ子は使えません。
+
+## v2.5.1 の変更点（v2.5.0 から）
+
+- `type-text` が送信ボタン（value が「検索」等）を入力欄と間違える不具合を修正
+  （入力対象からボタン類を除外）。プルダウンの表示名も直しました。
+
+## v2.5.0 の変更点（v2.4.2 から）
+
+- **read のツリー化**：`read --mode tree` で、見出し・フォームで区切られた
+  `outline` が返ります。要素には所属フォームや見出し（`ctx`）、無効状態、
+  チェック状態、入力中の値（パスワード等を除く）も付きます。
+- **文字指定の操作**：`click-text` / `type-text` が表示文字から要素を探します。
+  候補が複数なら一覧を返して止まります。
+- **番号の自己修復**：`click` / `type` の `--expect` で、ずれた番号を探し直します。
 
 ## v2.4.2 の変更点（v2.4.1 から）
 
