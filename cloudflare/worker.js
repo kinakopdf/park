@@ -132,7 +132,9 @@ async function handleGetResult(env, chan, id) {
   const key = resultKey(chan, id);
   const raw = await env.PARK_KV.get(key);
   if (!raw) return jsonOut({ ok: true, ready: false });
-  await env.PARK_KV.delete(key);
+  // No delete on read: the key expires on its own (expirationTtl 300s) and
+  // command ids are single-use. Keeping it also lets a retried fetch pick
+  // up a result whose first delivery was cut off mid-response.
   try {
     const entry = JSON.parse(raw);
     if (!entry || entry.exp <= Date.now()) return jsonOut({ ok: true, ready: false });
@@ -181,7 +183,7 @@ async function handleResult(env, chan, data) {
   await env.PARK_KV.put(resultKey(chan, rId), JSON.stringify(entry), {
     expirationTtl: RESULT_TTL_SEC,
   });
-  await touchSeen(env, chan, rTab, now, true);
+  await touchSeen(env, chan, rTab, now, false);
   return jsonOut({ ok: true });
 }
 

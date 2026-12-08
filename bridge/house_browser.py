@@ -210,7 +210,7 @@ def send_via_gas(gas_url: str, secret: str, tab: int, cmd: dict, timeout: float,
     last_ok_at = time.time()
     while time.time() < deadline:
         try:
-            r = gas_get_json(poll_url, timeout=15.0)
+            r = gas_get_json(poll_url, timeout=7.0)
         except Exception as e:
             # Transient cuts (e.g. RemoteDisconnected) come in bursts and
             # must not abandon the channel: the phone may already be running
@@ -250,9 +250,9 @@ def send_with_failover(channels: list, secret: str, tab: int, cmd: dict, timeout
     Retries on the next channel only when the first attempt hit a transport
     problem (send failure / no answer), reusing the same command id: the phone
     deduplicates by id and re-posts its cached result instead of executing
-    twice. The first channel gets up to 40s (its results can lag a little);
-    total wait is about 100s at most (or the caller's timeout when it is
-    larger, e.g. recipes, whose first attempt is never cut short).
+    twice. The first channel gets at least 40s (its results can lag a little)
+    and the failover channel at least 75s (long enough to catch the sub
+    channel's 60s watch cycle); recipes keep the caller's timeout as-is.
     """
     if len(channels) == 1:
         res = send_via_gas(channels[0], secret, tab, cmd, timeout=timeout)
@@ -260,12 +260,12 @@ def send_with_failover(channels: list, secret: str, tab: int, cmd: dict, timeout
         return res
     cmd_id = uuid.uuid4().hex[:12]
     started = time.time()
-    first_timeout = timeout if cmd.get("action") == "run_recipe" else min(40.0, timeout)
+    first_timeout = timeout if cmd.get("action") == "run_recipe" else max(40.0, timeout)
     first = send_via_gas(channels[0], secret, tab, cmd, timeout=first_timeout, cmd_id=cmd_id)
     if first.get("ok") or not first.get("transportError"):
         first.pop("transportError", None)
         return first
-    remain = max(timeout, 60.0 - (time.time() - started))
+    remain = max(75.0, timeout)
     second = send_via_gas(channels[1], secret, tab, cmd, timeout=remain, cmd_id=cmd_id)
     second.pop("transportError", None)
     if second.get("ok"):
