@@ -30,9 +30,14 @@ public final class BrowserBridgeClient {
     private static final int MAX_PROCESSED_CMD_IDS = 100;
     private static final long GAS_ACTIVE_INTERVAL_MS = 1500L;
     private static final long GAS_IDLE_INTERVAL_MS = 5000L;
-    private static final long GAS_ACTIVE_WINDOW_MS = 60_000L;
+    // v2.7.2: one shared activity window for both channels. After any command
+    // arrives (on either channel), both channels poll at the active interval
+    // for 5 minutes, so a burst of follow-up commands is picked up fast; the
+    // window is hard-capped from the last activity so it always decays back
+    // to the idle cadence on its own.
+    private static final long GAS_ACTIVE_WINDOW_MS = 300_000L;
     private static final long SUB_IDLE_INTERVAL_MS = 60_000L;
-    private static final long SUB_BOOST_WINDOW_MS = 150_000L;
+    private static final long SUB_BOOST_WINDOW_MS = 300_000L;
     private static final int MAX_CACHED_RESULTS = 20;
 
     private final Context appContext;
@@ -49,6 +54,10 @@ public final class BrowserBridgeClient {
 
     /** Until this time (ms), the sub channel polls at the active interval too. */
     private volatile long subBoostUntilMs = 0L;
+
+    /** Last time (ms) any channel received a command. Drives the shared
+     *  activity window and the activeUntil hint sent back in each result. */
+    private volatile long lastActivityAnyMs = 0L;
 
     private volatile boolean running;
     /** Wall-clock time of the most recent poll-loop iteration (watchdog evidence). */
@@ -133,6 +142,10 @@ public final class BrowserBridgeClient {
     // the sub channel (registered only when both URLs are set) watches every
     // 60s and boosts to 1.5s for 150s after it delivers a command, so a
     // one-way outage on the main channel heals without draining the battery.
+    // v2.7.2: the boost is now one shared 5-minute activity window — activity
+    // on either channel accelerates both, and each result envelope carries an
+    // activeUntil hint so the CLI can shorten its failover waits while the
+    // phone is known to be polling fast.
     // ------------------------------------------------------------------
     private static final class RelayChannel {
         final String url;
@@ -203,9 +216,10 @@ public final class BrowserBridgeClient {
             ch.backoffMs = 2000L;
             if (resp.optBoolean("hasCommand", false)) {
                 ch.lastActivityAtMs = now;
-                if (!ch.main) {
-                    subBoostUntilMs = now + SUB_BOOST_WINDOW_MS;
-                }
+                // Activity on either channel accelerates both: the next
+                // command may arrive on the other one.
+                lastActivityAnyMs = now;
+                subBoostUntilMs = now + SUB_BOOST_WINDOW_MS;
                 String enc = resp.optString("enc", "");
                 String cmdId = resp.optString("id", "");
                 handleRelayCommand(cfg, ch, chan, cmdId, enc);
@@ -218,7 +232,7 @@ public final class BrowserBridgeClient {
             }
             long interval;
             if (ch.main) {
-                interval = (now - ch.lastActivityAtMs) < GAS_ACTIVE_WINDOW_MS
+                interval = (now - lastActivityAnyMs) < GAS_ACTIVE_WINDOW_MS
                         ? GAS_ACTIVE_INTERVAL_MS
                         : GAS_IDLE_INTERVAL_MS;
             } else {
@@ -279,10 +293,15 @@ public final class BrowserBridgeClient {
             TabWebViewHolder holder = TabWebViewHolder.getOrCreate(appContext, tabIndex);
             JSONObject result = BrowserAutomationEngine.execute(holder, cfg, cmd);
 
+            // Finishing a command is activity too: the fast window runs from
+            // here, and the CLI is told how long it lasts (epoch seconds).
+            lastActivityAnyMs = System.currentTimeMillis();
+
             JSONObject envelope = new JSONObject();
             envelope.put("id", cmdId);
             envelope.put("tab", tabIndex);
             envelope.put("ts", System.currentTimeMillis() / 1000L);
+            envelope.put("activeUntil", (lastActivityAnyMs + GAS_ACTIVE_WINDOW_MS) / 1000L);
             envelope.put("result", result);
             String encResult = encryptResultFittingGas(cfg.token, envelope, result);
             if (!cmdId.isEmpty()) {

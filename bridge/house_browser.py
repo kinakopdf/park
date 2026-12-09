@@ -148,6 +148,54 @@ def save_config(cfg: dict):
         os.umask(old_umask)
 
 
+# ---------------------------------------------------------------------------
+# Phone fast-mode state (v2.7.2): the app reports activeUntil (epoch seconds)
+# in each result envelope while its shared activity window keeps both relay
+# channels polling fast. The CLI persists it per tab so separate invocations
+# can shorten their failover waits while the phone is known to be fast.
+# ---------------------------------------------------------------------------
+def state_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), ".house_state.json")
+
+
+def load_state() -> dict:
+    path = state_path()
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def note_phone_active(tab: int, active_until) -> None:
+    try:
+        until = float(active_until)
+    except (TypeError, ValueError):
+        return
+    st = load_state()
+    tabs = st.setdefault("tabs", {})
+    key = str(tab)
+    if until > float(tabs.get(key, {}).get("activeUntil", 0)):
+        tabs[key] = {"activeUntil": until}
+        old_umask = os.umask(0o077)
+        try:
+            with open(state_path(), "w", encoding="utf-8") as f:
+                json.dump(st, f, ensure_ascii=False, indent=2)
+            os.chmod(state_path(), 0o600)
+        finally:
+            os.umask(old_umask)
+
+
+def phone_is_active(tab: int) -> bool:
+    until = float(load_state().get("tabs", {}).get(str(tab), {}).get("activeUntil", 0))
+    now = time.time()
+    # Trust the hint only inside a sane window (the app's window is 300s), so
+    # a skewed phone clock can never stretch it.
+    return now < until <= now + 330.0
+
+
 def is_gas_url(url: str) -> bool:
     u = (url or "").strip()
     return u.startswith("https://script.google.com/") or u.startswith("https://script.googleusercontent.com/")
@@ -226,6 +274,7 @@ def send_via_gas(gas_url: str, secret: str, tab: int, cmd: dict, timeout: float,
                 env = decrypt_json(secret, r.get("enc", ""))
             except Exception as e:
                 return {"ok": False, "transportError": True, "error": f"中継結果の復号失敗: {e}"}
+            note_phone_active(tab, env.get("activeUntil"))
             return env.get("result", {"ok": True})
         time.sleep(1.0)
 
@@ -250,26 +299,49 @@ def send_with_failover(channels: list, secret: str, tab: int, cmd: dict, timeout
     Retries on the next channel only when the first attempt hit a transport
     problem (send failure / no answer), reusing the same command id: the phone
     deduplicates by id and re-posts its cached result instead of executing
-    twice. The first channel gets at least 40s (its results can lag a little)
-    and the failover channel at least 75s (long enough to catch the sub
-    channel's 60s watch cycle); recipes keep the caller's timeout as-is.
+    twice. Idle phone: the first channel gets at least 40s (its results can
+    lag a little) and the failover channel at least 75s (long enough to catch
+    the sub channel's 60s watch cycle); recipes keep the caller's timeout
+    as-is. When the phone has reported itself inside its fast activity window
+    (v2.7.2), both channels are polling at 1.5s, so the waits shrink to 20s /
+    30s. Giving up on a channel early is safe even mid-execution (the phone
+    deduplicates and re-posts the finished result to whichever channel asks
+    again), and if both legs fail the first channel is asked once more before
+    reporting failure, in case the result landed there in the meantime.
     """
     if len(channels) == 1:
         res = send_via_gas(channels[0], secret, tab, cmd, timeout=timeout)
         res.pop("transportError", None)
         return res
     cmd_id = uuid.uuid4().hex[:12]
-    started = time.time()
-    first_timeout = timeout if cmd.get("action") == "run_recipe" else max(40.0, timeout)
+    is_recipe = cmd.get("action") == "run_recipe"
+    active = (not is_recipe) and phone_is_active(tab)
+    if is_recipe:
+        first_timeout = timeout
+    elif active:
+        first_timeout = 20.0
+    else:
+        first_timeout = max(40.0, timeout)
     first = send_via_gas(channels[0], secret, tab, cmd, timeout=first_timeout, cmd_id=cmd_id)
     if first.get("ok") or not first.get("transportError"):
         first.pop("transportError", None)
         return first
-    remain = max(75.0, timeout)
+    remain = timeout if is_recipe else (30.0 if active else max(75.0, timeout))
     second = send_via_gas(channels[1], secret, tab, cmd, timeout=remain, cmd_id=cmd_id)
+    if second.get("ok") or not second.get("transportError"):
+        second.pop("transportError", None)
+        if second.get("ok"):
+            second["failover"] = True
+        return second
+    # Both legs failed on transport. The result may still be waiting on the
+    # first channel (posted after we stopped watching it), and re-asking with
+    # the same id makes the phone re-post its cached result there.
+    third = send_via_gas(channels[0], secret, tab, cmd, timeout=max(20.0, timeout), cmd_id=cmd_id)
+    third.pop("transportError", None)
+    if third.get("ok"):
+        third["failover"] = True
+        return third
     second.pop("transportError", None)
-    if second.get("ok"):
-        second["failover"] = True
     return second
 
 
