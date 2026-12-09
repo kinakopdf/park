@@ -24,6 +24,18 @@ import java.util.concurrent.atomic.AtomicReference;
  * v2.5.0 additions:
  * - read supports mode="tree": a compact grouped outline (headings / forms /
  *   interactive elements with context), and elements gain ctx/label/state fields.
+ * - read supports mode="data" (v2.7.3): card-style data extraction for pages
+ *   whose content lives in image tiles and embedded data rather than text —
+ *   product cards from img alt + nearby price text, plus JSON-LD products.
+ *   v2.7.4 adds link anchors: links whose own text carries a price
+ *   (e.g. Amazon mobile deal grid, where cards are big links, not imgs).
+ *   v2.7.5: link anchors fall back to textContent, length cap relaxed to
+ *   1600, data results carry a diag object (why cards were/weren't found),
+ *   and every read result reports appVersion so the running build is
+ *   verifiable from the bridge side.
+ *   Fixed recipe only (no script execution): alt/labels/hrefs/JSON-LD, never
+ *   script contents or hidden field values. Every read also reports
+ *   dataHint=true when the page looks like such a tile page.
  * - click_text / type_text: find elements by visible label at action time
  *   (robust against DOM drift that breaks index-based access).
  * - click_index / type_index accept an "expect" label: if the indexed element
@@ -317,10 +329,11 @@ public final class BrowserAutomationEngine {
                 + "var mode=" + JSONObject.quote(mode) + ";"
                 + "var text=(document.body && document.body.innerText) ? document.body.innerText.trim() : '';"
                 + "if(text.length>maxChars) text=text.slice(0,maxChars)+'\\n...(truncated)';"
+                + "if(mode==='data' && text.length>2000) text=text.slice(0,2000)+'\\n...(truncated)';"
                 + "var nodes=document.querySelectorAll('a,button,input,textarea,select,[role=button],[role=link]');"
                 + "var els=[];"
                 + "var idx=0;"
-                + "for(var i=0;i<nodes.length && idx<80;i++){"
+                + "for(var i=0;mode!=='data' && i<nodes.length && idx<80;i++){"
                 + "  var el=nodes[i];"
                 + "  if(!__vis(el)) continue;"
                 + "  el.setAttribute('data-house-idx', String(idx));"
@@ -362,11 +375,67 @@ public final class BrowserAutomationEngine {
                 + "  outline=lines.join('\\n');"
                 + "  if(outline.length>12000) outline=outline.slice(0,12000)+'\\n...(outline truncated)';"
                 + "}"
+                + "var allImgs=document.querySelectorAll('img[alt]');"
+                + "var imgAltCount=0;"
+                + "for(var ii=0;ii<allImgs.length;ii++){ if((allImgs[ii].getAttribute('alt')||'').length>=10) imgAltCount++; }"
+                + "var dataHint=(imgAltCount>=15 && text.length<3000);"
+                + "var cards=[]; var jsonld=[];"
+                + "if(mode==='data'){"
+                + "  var seenC={};"
+                + "  for(var ci=0;ci<allImgs.length && cards.length<40;ci++){"
+                + "    var im=allImgs[ci]; var alt=__norm(im.getAttribute('alt')||'');"
+                + "    if(alt.length<10) continue;"
+                + "    var cel=im, card=null;"
+                + "    for(var d=0;d<6 && cel;d++){ cel=cel.parentElement; if(!cel) break; var tt=cel.innerText||''; if(tt.length>=1500) break; if(/[¥￥$%]/.test(tt)){ card=cel; break; } }"
+                + "    if(!card) continue;"
+                + "    var ca=card.querySelector('a[href]'); var chref=ca?ca.href:'';"
+                + "    var ckey=(chref||alt).split('?')[0];"
+                + "    if(seenC[ckey]) continue; seenC[ckey]=1;"
+                + "    cards.push({name:alt.slice(0,140), href:chref.slice(0,300), text:__norm(card.innerText||'').slice(0,220)});"
+                + "  }"
+                + "  var allLinks=document.querySelectorAll('a[href]');"
+                + "  var dg={links:allLinks.length, imgs:imgAltCount, price:0, tooLong:0, tooShort:0, imgCards:cards.length, linkCards:0};"
+                + "  for(var lj=0;lj<allLinks.length && cards.length<40;lj++){"
+                + "    var la=allLinks[lj]; var lt=__norm(la.innerText||la.textContent||'');"
+                + "    if(!/[¥￥]\\s?[\\d,]{3,}/.test(lt)) continue;"
+                + "    dg.price++;"
+                + "    if(lt.length<20){ dg.tooShort++; continue; }"
+                + "    if(lt.length>1600){ dg.tooLong++; continue; }"
+                + "    var lkey=(la.href||lt).split('?')[0];"
+                + "    if(seenC[lkey]) continue; seenC[lkey]=1;"
+                + "    cards.push({name:lt.slice(0,140), href:(la.href||'').slice(0,300), text:lt.slice(0,220)}); dg.linkCards++;"
+                + "  }"
+                + "  var lds=document.querySelectorAll('script[type=\"application/ld+json\"]');"
+                + "  for(var li=0;li<lds.length && jsonld.length<20;li++){"
+                + "    try{"
+                + "      var stack=[JSON.parse(lds[li].textContent||'null')];"
+                + "      while(stack.length && jsonld.length<20){"
+                + "        var cur=stack.pop(); if(!cur) continue;"
+                + "        if(Array.isArray(cur)){ for(var ai=0;ai<cur.length;ai++) stack.push(cur[ai]); continue; }"
+                + "        if(typeof cur==='object'){"
+                + "          if(cur.name && (cur.offers || (cur['@type'] && String(cur['@type']).indexOf('Product')>=0))){"
+                + "            var pr=''; if(cur.offers){ var of=Array.isArray(cur.offers)?cur.offers[0]:cur.offers; if(of && of.price) pr=String(of.price); }"
+                + "            jsonld.push({name:__norm(String(cur.name)).slice(0,140), price:pr, url:String(cur.url||'').slice(0,300)});"
+                + "          }"
+                + "          for(var kk in cur){ if(cur[kk] && typeof cur[kk]==='object') stack.push(cur[kk]); }"
+                + "        }"
+                + "      }"
+                + "    }catch(e){}"
+                + "  }"
+                + "}"
                 + "var res={ok:true, url:location.href, title:document.title||'', text:text, elements:els};"
                 + "if(mode==='tree') res.outline=outline;"
+                + "if(mode==='data'){ res.cards=cards; if(jsonld.length) res.jsonld=jsonld; if(typeof dg!=='undefined') res.diag=dg; }"
+                + "if(dataHint) res.dataHint=true;"
                 + "return JSON.stringify(res);"
                 + "})()";
-        return evalJsonObject(wv, js);
+        JSONObject out = evalJsonObject(wv, js);
+        try {
+            String vn = wv.getContext().getPackageManager()
+                    .getPackageInfo(wv.getContext().getPackageName(), 0).versionName;
+            out.put("appVersion", vn);
+        } catch (Exception ignored) {}
+        return out;
     }
 
     private static JSONObject handleClick(WebView wv, JSONObject cmd, boolean byIndex) throws Exception {

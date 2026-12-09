@@ -1,7 +1,7 @@
-# パーク v2.7.2（ブリッジ版）ビルド＆セットアップ手順書（Muse 向け）
+# パーク v2.7.5（ブリッジ版）ビルド＆セットアップ手順書（Muse 向け）
 
 この文書は、ユーザーの Muse が読んで、そのまま実行するための手順書です。
-ユーザーが「このキットで『パーク v2.7.2』をビルドしてセットアップして」と頼んだら、以下を順に実行してください。
+ユーザーが「このキットで『パーク v2.7.5』をビルドしてセットアップして」と頼んだら、以下を順に実行してください。
 この文書だけで完結するよう書かれています。分からない点は推測で進めず、ユーザーに確認してください。
 
 ## これは何か
@@ -21,6 +21,12 @@
 - ページの読み取りは、見出しやフォームで区切る「ツリー読み」も選べます。
   ボタンや入力欄は、番号だけでなく表示文字でも指定でき、複数の操作を
   まとめた「レシピ」を1回の往復で実行することもできます。
+- v2.7.5 では「データ読み」も選べます。画像タイルと裏側のデータでできた
+  ページ（例：Amazon のセール一覧）から、商品カード（商品名・価格・割引率・
+  リンク先）と埋め込み商品データを拾います。拾うのは画像の説明文・ラベル・
+  リンク先・埋め込み商品データだけで、スクリプト本文や隠し項目の値は取りません。
+  サイト側が「表示された分だけ中身を作る」作りのページでは、アプリを画面に
+  出した状態で読む必要があります（裏のタブでは殻しか読めません）。
 - 通信の中身はすべて **ChaCha20 + HMAC-SHA256 でエンドツーエンド暗号化** されます。
   伝言板の管理人である Google にも中身は読めません。伝言板のメモは5分で自動消滅します。
 - Meta 公式アプリではありません。個人制作の非公式ツールです。
@@ -30,7 +36,8 @@
 - `app/` … アプリのソースコード一式（Java、Gradle 不使用、ビルドスクリプト付き）
 - `bridge/` … Muse 側の操作道具（`house_browser.py`）と、Muse へ渡す説明文（`MUSE_INSTRUCTIONS.md`）
 - `gas/` … 伝言板のコード（`Code.gs`。`Code.txt` は同じ内容のテキスト版で、スマホでコピーしやすい形です）
-- `cloudflare/` … もう一つの伝言板（Cloudflare Workers）のコード（`worker.js`、任意）
+- `cloudflare/` … もう一つの伝言板（Cloudflare Workers）のコード（任意）。
+  `worker.js` が Durable Objects 版（標準）、`worker-kv.js` が KV 版（旧版）
 
 ## 前提
 
@@ -67,7 +74,7 @@ chmod +x build.sh
   更新版を出すときは同じ鍵が必要なので、鍵ファイル（`app/personal.keystore` と
   `app/.keystore.pass`）はユーザーの環境に大切に保管してください。鍵を失うと更新を出せなくなります。
 - 成功すると `app/out/house.apk` ができます。ビルド末尾の `aapt2 dump badging` 出力で
-  `package: name='jp.kinako.house' versionCode='15' versionName='2.7.2'` と出れば正常です。
+  `package: name='jp.kinako.house' versionCode='18' versionName='2.7.5'` と出れば正常です。
 
 ### 4. ユーザーに渡してインストールしてもらう
 
@@ -127,10 +134,11 @@ python3 bridge/house_browser.py --tab 1 read
 GAS の経路が詰まったときの予備として、Cloudflare Workers（無料）も登録できます。
 ユーザーに Cloudflare のアカウントを作ってもらい（無料・カード不要）、次を行います。
 
-1. Cloudflare のダッシュボードで、KV の名前空間（例：`park-relay`）を作成する
-2. Worker を作成し、同梱の `cloudflare/worker.js` の内容に差し替えてデプロイする
-3. その Worker の設定で、変数名 **`PARK_KV`** に、手順1の KV 名前空間を紐付ける
-4. 発行された URL（`https://<名前>.<サブドメイン>.workers.dev`）を控える
+1. Worker を作成し、同梱の `cloudflare/worker.js` の内容に差し替えてデプロイする
+2. その Worker の「設定」→「バインディング」→「追加」→「Durable Objects」で、
+   変数名 **`PARK_ROOM`** に、その Worker 自身が公開するクラス **ParkRoom** を紐付ける
+   （KV 版と違い、名前空間の事前作成は要りません）
+3. 発行された URL（`https://<名前>.<サブドメイン>.workers.dev`）を控える
 
 ```bash
 # Workers の URL も登録する（合言葉と GAS URL はそのまま保持されます）
@@ -140,8 +148,19 @@ python3 bridge/house_browser.py init --workers-url "https://<名前>.<サブド�
 - スマホ側では、同じタブのブリッジ設定で「Workers の URL」にもその URL を貼って保存してください。
 - 両方登録されると、Workers がメイン・GAS がサブに自動でなります。
   `status` は Workers から優先して答え、`ping` が速く返れば Workers 経由です。
-- Workers の無料枠では、KV への書き込み回数に1日の上限（1,000回）があります。
-  worker.js は在席の書き込みを間引いて、この枠に収まるよう作ってあります。
+- worker.js は Durable Objects（伝言板 2.8.0）です。KV の「書いた結果が
+  見えるまでの遅れ（最大60秒ほど）」がない強整合で、往復が速くなります。
+  Durable Objects の無料枠は、リクエスト10万回/日・書込10万行/日などです。
+  worker.js は空の見回りでは書き込まないよう作ってあり、通常の使い方では
+  枠に収まります。枠を超えると課金ではなくエラーになり、GAS 予備が受けます。
+- ダッシュボードのバインディング追加がうまくいかない場合は、Cloudflare 公式の
+  cf コマンドでデプロイする方法もあります（`cloudflare.config.ts` で
+  Durable Objects のバインディングと SQLite ストレージを指定して
+  `cf deploy`。作者環境ではこの方法で検証済みです）。
+- KV で運用したい場合は `cloudflare/worker-kv.js`（旧版）を使ってください。
+  その場合は KV の名前空間を作成し、変数名 `PARK_KV` に紐付けます。
+  KV の無料枠は書き込み1,000回/日で、worker-kv.js は在席の書き込みを
+  間引いてこの枠に収まるよう作ってあります。
 
 ## 日常の使い方（Muse が実行）
 
@@ -155,6 +174,7 @@ python3 bridge/house_browser.py --tab 1 type 2 "検索キーワード"
 python3 bridge/house_browser.py --tab 1 click-text "検索"    # 表示文字で押す
 python3 bridge/house_browser.py --tab 1 type-text "名前" "山田"  # 表示文字で入力先を探す
 python3 bridge/house_browser.py --tab 1 read --mode tree    # 見出し・フォームで区切った読み取り
+python3 bridge/house_browser.py --tab 1 read --mode data    # 商品カード等のデータ読み（画像タイル型ページ用）
 python3 bridge/house_browser.py --tab 1 scroll 600
 python3 bridge/house_browser.py --tab 1 back
 python3 bridge/house_browser.py --tab 1 recipe recipe.json  # 複数の操作を1往復で実行
@@ -182,6 +202,27 @@ python3 bridge/house_browser.py --tab 1 recipe recipe.json  # 複数の操作を
   ユーザーが該当タブの設定に貼る形が原則です。発行した Muse 以外は、
   そのタブを見たり操作したりできません。
 - もっと分けたい場合は、伝言板自体をタブごとに別々に作る（Google アカウントを分ける）こともできます。
+
+## 伝言板 2.8.0 の変更点（Workers 版のみ）
+
+- **保存方式を Workers KV から Durable Objects に変更**。KV の結果整合性
+  （書いた結果が見えるまで最大60秒ほど）による遅れが無くなり、実測で
+  ping の往復が数十秒→1〜5秒になりました。セットアップは PARK_KV の
+  紐付けから PARK_ROOM のバインディング追加に変わります（手順8）。
+  API・URL・合言葉は無変更で、アプリと操作道具はそのまま使えます。
+
+## v2.7.5 の変更点（v2.7.2 から）
+
+- **データ読み（read --mode data）**：画像タイル型ページから商品カードと
+  埋め込み商品データ（JSON-LD）を拾います。結果には診断情報（diag）と
+  アプリの版番号（appVersion）が付きます。
+- （v2.7.3・v2.7.4 はデータ読みの試作版です）
+
+## v2.7.2 の変更点（v2.7.1 から）
+
+- **動き始めたら加速する見回り**：命令が届くと、その後5分間は両経路とも
+  1.5秒間隔で見回ります。結果には「あと何分速い状態か」（activeUntil）の
+  申告が付き、操作道具は待ち直しの時間を短くします。
 
 ## v2.7.1 の変更点（v2.7.0 から）
 

@@ -362,6 +362,15 @@ public final class BrowserBridgeClient {
                     result.put("outline", ol.substring(0, olimit) + "\n...(省略)");
                 }
             }
+            if (result.has("cards")) {
+                JSONArray cds = result.optJSONArray("cards");
+                int keepC = limit <= 4000 ? 10 : (limit <= 12000 ? 20 : 40);
+                if (cds != null && cds.length() > keepC) {
+                    JSONArray keptC = new JSONArray();
+                    for (int i = 0; i < keepC; i++) keptC.put(cds.get(i));
+                    result.put("cards", keptC);
+                }
+            }
             if (limit <= 12000 && result.has("elements")) {
                 JSONArray els = result.optJSONArray("elements");
                 int keep = limit <= 4000 ? 25 : 50;

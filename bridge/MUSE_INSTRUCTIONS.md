@@ -1,10 +1,10 @@
-# Muse へそのまま渡す説明文・指示書（パーク v2.7.1 Google Apps Script サーバー不要版）
+# Muse へそのまま渡す説明文・指示書（パーク v2.7.5 Google Apps Script サーバー不要版）
 
 以下をそのまま自分の Muse に渡して使ってください。
 
 ---
 
-## このキット（パーク v2.7.1）の仕組み
+## このキット（パーク v2.7.5）の仕組み
 
 - **サーバー契約不要・新規登録不要・無料・固定 URL** で、あなたの VM（Muse Secure VM）とユーザーのスマホ上の「パーク」をつなぐ自動操作キットです。
 - 中継には、ユーザー自身の Google アカウントで作った **Google Apps Script（`https://script.google.com/macros/s/.../exec`）** を使います。
@@ -14,7 +14,7 @@
 ## 初回セットアップ手順
 
 ### ステップ1：APK をビルドしてユーザーに渡す（Muse が実行）
-- 既存の `kinakopdf/house` の `app/res/`（アイコン）を残したまま、このキットの `app/` を上書きして `./app/build.sh` を実行し、`app/out/house.apk`（versionName 2.7.1）をユーザーに渡してインストールしてもらってください。
+- 既存の `kinakopdf/house` の `app/res/`（アイコン）を残したまま、このキットの `app/` を上書きして `./app/build.sh` を実行し、`app/out/house.apk`（versionName 2.7.5）をユーザーに渡してインストールしてもらってください。
 
 ### ステップ2：ユーザーに Google Apps Script をデプロイしてもらう（初回のみ約2分）
 - 同梱の `gas/Code.gs` をユーザーに渡し、次の手順でウェブアプリ URL を発行してもらってください：
@@ -44,7 +44,9 @@ python3 bridge/house_browser.py --tab 1 ping
 
 ### ステップ4（任意）：予備の伝言板（Cloudflare Workers）
 - GAS が詰まったときの予備に、同梱の `cloudflare/worker.js` を Cloudflare Workers（無料）へ
-  デプロイし、KV 名前空間を変数名 `PARK_KV` で紐付けると、もう一つの伝言板になります。
+  デプロイし、Durable Objects のバインディングを変数名 `PARK_ROOM`（クラスはその Worker
+  自身の `ParkRoom`）で追加すると、もう一つの伝言板になります。KV 版（worker-kv.js）を
+  使う場合は、KV 名前空間を変数名 `PARK_KV` で紐付けてください。
 - `python3 bridge/house_browser.py init --workers-url "https://<名前>.<サブドメイン>.workers.dev"`
   で登録し、スマホ側の設定でも「Workers の URL」に同じ URL を貼ってもらってください。
   両方ある場合は Workers がメイン、GAS がサブに自動でなります。
@@ -59,11 +61,13 @@ python3 bridge/house_browser.py --tab 1 click 5
 python3 bridge/house_browser.py --tab 1 click-text "検索"
 python3 bridge/house_browser.py --tab 1 type-text "名前" "山田"
 python3 bridge/house_browser.py --tab 1 read --mode tree
+python3 bridge/house_browser.py --tab 1 read --mode data
 python3 bridge/house_browser.py --tab 1 scroll 600
 python3 bridge/house_browser.py --tab 1 recipe recipe.json
 ```
 
 - **レシピで番号指定（click_index / type_index）を使うときの注意**：要素番号は `read` を実行した時点で振られます。`open` の直後に番号指定をすると「入力要素が見つかりません」になります。レシピの中では `open → wait → read → 番号指定` の順に、read ステップを挟んでください。文字指定（click_text / type_text）は番号が要らないので、この制約はありません。画面の作りが変わってもずれにくいので、使える場面では文字指定を優先してください。
+- **データ読み（read --mode data）**：画像タイル型のページ（例：Amazon のセール一覧）から、商品カード（結果の `cards`：商品名・価格・割引率・リンク先）と埋め込み商品データ（`jsonld`）を拾います。結果の `diag` に内訳（リンク数・価格を含む数・カード化できた数）が入るので、取れないときはまずそれを見てください。サイト側が「画面に表示された分だけ中身を作る」作りのページでは、裏で待機しているタブからは殻しか読めません。その場合は、ユーザーにパークのアプリを画面に出してもらってから読み直してください。読み取り結果の `appVersion` で、動いているアプリの版を確認できます。
 
 ## 安全ルール（必ず守ること）
 - 「購入」「注文確定」「決済」「支払」「送信」「削除」「退会」「解約」などの危険操作はスマホ側のガードで停止し `needsConfirmation: true` が返ります。必ずチャットでユーザーの承認を得てから `--confirm` を付けて再実行してください。

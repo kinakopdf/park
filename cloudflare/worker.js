@@ -1,34 +1,44 @@
 /**
- * パーク用 Cloudflare Workers リレー（GAS 版と完全互換 API）
+ * パーク用 Cloudflare Workers リレー（Durable Objects 版、Worker 2.8.0）
+ *
+ * GAS 版・KV 版（Worker 2.7.1）と完全互換の API を保ちながら、状態の置き場を
+ * Workers KV から Durable Objects に移したもの。
+ *
+ * 移した理由: Workers KV は結果整合性で、書いた結果が別の地点から見えるまで
+ * 最大60秒ほどかかることがある（公式仕様）。Durable Objects は部屋
+ * （合言葉から決まる chan）ごとに1つの担当オブジェクトが全リクエストを
+ * 順番に処理するため、自分の書いたものを即座に読み直せる（強整合）。
+ * 実測でも命令の往復が数十秒→数秒に縮んだ。
  *
  * セットアップ手順（初回のみ）:
  * 1. https://dash.cloudflare.com/ で無料アカウントを作成
- * 2. 左メニュー「ストレージとデータベース」→「Workers KV」で名前空間を作成（例: park-kv）
- * 3. 「コンピューティング」→「Workers と Pages」で Worker を作成（例: park）
- * 4. Worker の「設定」→「バインディング」で KV 名前空間バインディングを追加
- *    - 変数名: PARK_KV （この名前でないと動きません）
- *    - 名前空間: 手順2で作ったもの
- * 5. 「コードを編集」で、このファイルの内容をすべて貼り付けて「デプロイ」
- * 6. 表示される URL（https://park.<あなたのサブドメイン>.workers.dev）を
+ * 2. 「コンピューティング」→「Workers と Pages」で Worker を作成
+ * 3. 「コードを編集」で、このファイルの内容をすべて貼り付けて「デプロイ」
+ * 4. Worker の「設定」→「バインディング」→「追加」→「Durable Objects」で:
+ *    - 変数名: PARK_ROOM （この名前でないと動きません）
+ *    - クラス: この Worker 自身が公開する ParkRoom
+ *    を選んで保存（KV 版と違い、名前空間の事前作成は要りません）
+ *    ※ うまくいかない場合は、Muse に頼んで cf コマンドでデプロイする
+ *      方法もあります（BUILD_WITH_MUSE.md 参照。作者環境ではこちらで検証済み）
+ * 5. 表示される URL（https://<名前>.<あなたのサブドメイン>.workers.dev）を
  *    スマホの「パーク」の Workers URL 欄と、Muse の CLI 設定に入力すれば完了です
  *
  * ※ 通信の中身はすべて ChaCha20 + HMAC-SHA256 でエンドツーエンド暗号化されるため、
  *    この Worker 側には暗号文しか通りません。
+ * ※ KV で運用したい場合は worker-kv.js（旧版）も同梱しています。
  *
- * 状態は役割ごとに KV の別キーへ分けて保持します（Worker 2.7.1〜）:
- * - q:<chan>:<tab>    命令の行列（書く人: CLI の送信とスマホの取り出し）
- * - res:<chan>:<id>   結果（書く人: スマホだけ。CLI が取得して消す）
- * - seen:<chan>:<tab> 在席の最終確認（書く人: スマホだけ）
- * 1キーに全部をまとめると、読み直して丸ごと書き戻す際に別の書込を
- * 上書きして消してしまう事故が起きるため、この形にしています。
- * Workers KV 無料枠（書込 1,000回/日）を守るため:
- * - 空の poll では書込をしません（在席 seen の書込は約300秒に1回まで間引き）
- * - 結果は KV の有効期限（300秒）で自動的に消えます
+ * 状態は部屋オブジェクトの中に保持する:
+ * - queues: タブごとの命令の行列（メモリ＋ストレージへ保存）
+ * - res:<id>: 結果（ストレージ。300秒で期限切れ、読むときに掃除）
+ * - seen: タブごとの最終確認（メモリが正。ストレージへは約300秒に1回保存）
+ *
+ * 無料枠メモ（Durable Objects、SQLite バックエンド）:
+ * - リクエスト 100,000回/日、実行時間 13,000 GB-秒/日、書込 100,000行/日
+ * - 空の poll ではストレージへ書かない（節約方針は KV 版と同じ）
  */
 
-const VERSION = "2.7.1";
+const VERSION = "2.8.0-do";
 const RESULT_TTL_MS = 300 * 1000;
-const RESULT_TTL_SEC = 300;
 const SEEN_WRITE_THROTTLE_MS = 300 * 1000;
 const ONLINE_THRESHOLD_SEC = 360;
 const QUEUE_CAP = 20;
@@ -37,154 +47,177 @@ export default {
   async fetch(request, env) {
     try {
       const url = new URL(request.url);
+      if (request.method === "GET" && url.searchParams.get("op") === "health") {
+        return jsonOut({ ok: true, service: "house-gas-relay", version: VERSION });
+      }
+      if (!env.PARK_ROOM) {
+        return jsonOut({ ok: false, error: "DO binding PARK_ROOM is not configured" });
+      }
+      let chan = "";
       if (request.method === "GET") {
-        const op = url.searchParams.get("op") || "";
-        if (op === "health") {
-          return jsonOut({ ok: true, service: "house-gas-relay", version: VERSION });
-        }
-        const chan = sanitizeKey(url.searchParams.get("chan"));
-        if (!chan) return jsonOut({ ok: false, error: "missing chan" });
-        if (!env.PARK_KV) return jsonOut({ ok: false, error: "KV binding PARK_KV is not configured" });
-        if (op === "poll") return await handlePoll(env, chan, sanitizeTab(url.searchParams.get("tab")));
-        if (op === "get_result") return await handleGetResult(env, chan, sanitizeKey(url.searchParams.get("id")));
-        if (op === "status") return await handleStatus(env, chan);
-        return jsonOut({ ok: false, error: "unknown op: " + op });
+        chan = sanitizeKey(url.searchParams.get("chan"));
+      } else if (request.method === "POST") {
+        // chan is needed to pick the room; peek at the body without consuming
+        // the original request (clone so the DO still receives the body).
+        const peek = await request.clone().json().catch(() => ({}));
+        chan = sanitizeKey(peek.chan);
+      } else {
+        return jsonOut({ ok: false, error: "method not allowed" });
       }
-      if (request.method === "POST") {
-        const data = await request.json().catch(() => ({}));
-        const op = String(data.op || "");
-        const chan = sanitizeKey(data.chan);
-        if (!chan) return jsonOut({ ok: false, error: "missing chan" });
-        if (!env.PARK_KV) return jsonOut({ ok: false, error: "KV binding PARK_KV is not configured" });
-        if (op === "cmd") return await handleCmd(env, chan, data);
-        if (op === "result") return await handleResult(env, chan, data);
-        return jsonOut({ ok: false, error: "unknown op: " + op });
-      }
-      return jsonOut({ ok: false, error: "method not allowed" });
+      if (!chan) return jsonOut({ ok: false, error: "missing chan" });
+      const stub = env.PARK_ROOM.get(env.PARK_ROOM.idFromName(chan));
+      return await stub.fetch(request);
     } catch (err) {
       return jsonOut({ ok: false, error: String(err) });
     }
   },
 };
 
-function queueKey(chan, tab) {
-  return "q:" + chan + ":" + tab;
-}
-
-function resultKey(chan, id) {
-  return "res:" + chan + ":" + id;
-}
-
-function seenKey(chan, tab) {
-  return "seen:" + chan + ":" + tab;
-}
-
-async function loadQueue(env, chan, tab) {
-  const raw = await env.PARK_KV.get(queueKey(chan, tab));
-  if (!raw) return [];
-  try {
-    const q = JSON.parse(raw);
-    return Array.isArray(q) ? q : [];
-  } catch (e) {
-    return [];
+export class ParkRoom {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.queues = null; // { "1": [...], "2": [...], "3": [...] }
+    this.seen = null; // { "1": ms, ... }
+    this.seenPersisted = {}; // tab -> ms last written to storage
+    this.initPromise = null;
   }
-}
 
-/** Drops expired queue items in place. Returns true if anything changed. */
-function pruneQueue(queue, now) {
-  let changed = false;
-  for (let i = queue.length - 1; i >= 0; i--) {
-    if (!queue[i] || !queue[i].ts || now - queue[i].ts > RESULT_TTL_MS) {
-      queue.splice(i, 1);
-      changed = true;
+  async ensureInit() {
+    if (this.queues !== null) return;
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        const q = await this.ctx.storage.get("queues");
+        const s = await this.ctx.storage.get("seen");
+        this.queues = q && typeof q === "object" ? q : {};
+        this.seen = s && typeof s === "object" ? s : {};
+        this.seenPersisted = { ...this.seen };
+      })();
+    }
+    await this.initPromise;
+  }
+
+  async fetch(request) {
+    try {
+      await this.ensureInit();
+      const url = new URL(request.url);
+      if (request.method === "GET") {
+        const op = url.searchParams.get("op") || "";
+        if (op === "poll") return await this.handlePoll(sanitizeTab(url.searchParams.get("tab")));
+        if (op === "get_result") return await this.handleGetResult(sanitizeKey(url.searchParams.get("id")));
+        if (op === "status") return this.handleStatus();
+        return jsonOut({ ok: false, error: "unknown op: " + op });
+      }
+      if (request.method === "POST") {
+        const data = await request.json().catch(() => ({}));
+        const op = String(data.op || "");
+        if (op === "cmd") return await this.handleCmd(data);
+        if (op === "result") return await this.handleResult(data);
+        return jsonOut({ ok: false, error: "unknown op: " + op });
+      }
+      return jsonOut({ ok: false, error: "method not allowed" });
+    } catch (err) {
+      return jsonOut({ ok: false, error: String(err) });
     }
   }
-  return changed;
-}
 
-async function touchSeen(env, chan, tab, now, force) {
-  const key = seenKey(chan, tab);
-  if (!force) {
-    const last = Number((await env.PARK_KV.get(key)) || 0);
-    if (now - last < SEEN_WRITE_THROTTLE_MS) return;
+  queueFor(tab) {
+    const k = String(tab);
+    if (!Array.isArray(this.queues[k])) this.queues[k] = [];
+    return this.queues[k];
   }
-  await env.PARK_KV.put(key, String(now));
-}
 
-async function handlePoll(env, chan, tab) {
-  const now = Date.now();
-  await touchSeen(env, chan, tab, now, false);
-  const queue = await loadQueue(env, chan, tab);
-  const pruned = pruneQueue(queue, now);
-  let item = null;
-  if (queue.length > 0) {
-    item = queue.shift();
+  pruneQueue(queue, now) {
+    let changed = false;
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (!queue[i] || !queue[i].ts || now - queue[i].ts > RESULT_TTL_MS) {
+        queue.splice(i, 1);
+        changed = true;
+      }
+    }
+    return changed;
   }
-  if (item || pruned) {
-    await env.PARK_KV.put(queueKey(chan, tab), JSON.stringify(queue));
-  }
-  if (!item) return jsonOut({ ok: true, hasCommand: false });
-  return jsonOut({ ok: true, hasCommand: true, id: item.id, enc: item.enc });
-}
 
-async function handleGetResult(env, chan, id) {
-  if (!id) return jsonOut({ ok: false, error: "missing id" });
-  const key = resultKey(chan, id);
-  const raw = await env.PARK_KV.get(key);
-  if (!raw) return jsonOut({ ok: true, ready: false });
-  // No delete on read: the key expires on its own (expirationTtl 300s) and
-  // command ids are single-use. Keeping it also lets a retried fetch pick
-  // up a result whose first delivery was cut off mid-response.
-  try {
-    const entry = JSON.parse(raw);
-    if (!entry || entry.exp <= Date.now()) return jsonOut({ ok: true, ready: false });
+  async persistQueues() {
+    await this.ctx.storage.put("queues", this.queues);
+  }
+
+  async touchSeen(tab, now, force) {
+    this.seen[String(tab)] = now;
+    const last = this.seenPersisted[String(tab)] || 0;
+    if (force || now - last >= SEEN_WRITE_THROTTLE_MS) {
+      this.seenPersisted[String(tab)] = now;
+      await this.ctx.storage.put("seen", this.seen);
+    }
+  }
+
+  async handlePoll(tab) {
+    const now = Date.now();
+    await this.touchSeen(tab, now, false);
+    const queue = this.queueFor(tab);
+    const pruned = this.pruneQueue(queue, now);
+    let item = null;
+    if (queue.length > 0) item = queue.shift();
+    if (item || pruned) await this.persistQueues();
+    if (!item) return jsonOut({ ok: true, hasCommand: false });
+    return jsonOut({ ok: true, hasCommand: true, id: item.id, enc: item.enc });
+  }
+
+  async handleGetResult(id) {
+    if (!id) return jsonOut({ ok: false, error: "missing id" });
+    const key = "res:" + id;
+    const entry = await this.ctx.storage.get(key);
+    if (!entry) return jsonOut({ ok: true, ready: false });
+    if (!entry.exp || entry.exp <= Date.now()) {
+      await this.ctx.storage.delete(key);
+      return jsonOut({ ok: true, ready: false });
+    }
     return jsonOut({ ok: true, ready: true, enc: entry.enc });
-  } catch (e) {
-    return jsonOut({ ok: true, ready: false });
   }
-}
 
-async function handleStatus(env, chan) {
-  const now = Date.now();
-  const tabs = {};
-  for (let t = 1; t <= 3; t++) {
-    const raw = await env.PARK_KV.get(seenKey(chan, t));
-    if (raw) {
-      const ago = Math.round(((now - Number(raw)) / 1000) * 10) / 10;
-      tabs[String(t)] = { online: ago < ONLINE_THRESHOLD_SEC, lastSeenSecAgo: ago };
-    } else {
-      tabs[String(t)] = { online: false, lastSeenSecAgo: null };
+  handleStatus() {
+    const now = Date.now();
+    const tabs = {};
+    for (let t = 1; t <= 3; t++) {
+      const raw = this.seen[String(t)];
+      if (raw) {
+        const ago = Math.round(((now - Number(raw)) / 1000) * 10) / 10;
+        tabs[String(t)] = { online: ago < ONLINE_THRESHOLD_SEC, lastSeenSecAgo: ago };
+      } else {
+        tabs[String(t)] = { online: false, lastSeenSecAgo: null };
+      }
     }
+    return jsonOut({ ok: true, tabs: tabs });
   }
-  return jsonOut({ ok: true, tabs: tabs });
-}
 
-async function handleCmd(env, chan, data) {
-  const tab = sanitizeTab(data.tab);
-  const id = sanitizeKey(data.id);
-  const enc = String(data.enc || "");
-  if (!id || !enc) return jsonOut({ ok: false, error: "missing id or enc" });
-  const now = Date.now();
-  const queue = await loadQueue(env, chan, tab);
-  pruneQueue(queue, now);
-  if (queue.length >= QUEUE_CAP) queue.splice(0, queue.length - QUEUE_CAP + 1);
-  queue.push({ id: id, enc: enc, ts: now });
-  await env.PARK_KV.put(queueKey(chan, tab), JSON.stringify(queue));
-  return jsonOut({ ok: true, id: id });
-}
+  async handleCmd(data) {
+    const tab = sanitizeTab(data.tab);
+    const id = sanitizeKey(data.id);
+    const enc = String(data.enc || "");
+    if (!id || !enc) return jsonOut({ ok: false, error: "missing id or enc" });
+    const now = Date.now();
+    const queue = this.queueFor(tab);
+    this.pruneQueue(queue, now);
+    if (queue.length >= QUEUE_CAP) queue.splice(0, queue.length - QUEUE_CAP + 1);
+    queue.push({ id: id, enc: enc, ts: now });
+    await this.persistQueues();
+    return jsonOut({ ok: true, id: id });
+  }
 
-async function handleResult(env, chan, data) {
-  const rTab = sanitizeTab(data.tab);
-  const rId = sanitizeKey(data.id);
-  const rEnc = String(data.enc || "");
-  if (!rId || !rEnc) return jsonOut({ ok: false, error: "missing id or enc" });
-  const now = Date.now();
-  const entry = { enc: rEnc, exp: now + RESULT_TTL_MS };
-  await env.PARK_KV.put(resultKey(chan, rId), JSON.stringify(entry), {
-    expirationTtl: RESULT_TTL_SEC,
-  });
-  await touchSeen(env, chan, rTab, now, false);
-  return jsonOut({ ok: true });
+  async handleResult(data) {
+    const rTab = sanitizeTab(data.tab);
+    const rId = sanitizeKey(data.id);
+    const rEnc = String(data.enc || "");
+    if (!rId || !rEnc) return jsonOut({ ok: false, error: "missing id or enc" });
+    const now = Date.now();
+    await this.ctx.storage.put("res:" + rId, { enc: rEnc, exp: now + RESULT_TTL_MS });
+    // Opportunistic sweep of expired results (few keys at this scale).
+    const all = await this.ctx.storage.list({ prefix: "res:" });
+    for (const [k, v] of all) {
+      if (v && v.exp && v.exp <= now) await this.ctx.storage.delete(k);
+    }
+    await this.touchSeen(rTab, now, false);
+    return jsonOut({ ok: true });
+  }
 }
 
 function sanitizeKey(s) {

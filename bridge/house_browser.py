@@ -470,8 +470,8 @@ def main():
 
     p_read = sub.add_parser("read", help="Read page text and indexed interactive elements")
     p_read.add_argument("--max-chars", type=int, default=8000)
-    p_read.add_argument("--mode", choices=["flat", "tree"], default="flat",
-                        help="tree: grouped outline (headings/forms) + element context")
+    p_read.add_argument("--mode", choices=["flat", "tree", "data"], default="flat",
+                        help="tree: grouped outline + element context; data: card-style data (img alt/prices, JSON-LD) for tile pages")
 
     p_click = sub.add_parser("click", help="Click interactive element by index from `read`")
     p_click.add_argument("index", type=int)
