@@ -51,6 +51,8 @@ public final class BrowserBridgeClient {
     private volatile long subBoostUntilMs = 0L;
 
     private volatile boolean running;
+    /** Wall-clock time of the most recent poll-loop iteration (watchdog evidence). */
+    private volatile long lastPollAtMs = 0L;
     private volatile String statusMessage = "停止中";
     private Thread workerThread;
     private volatile HttpURLConnection activeConn;
@@ -64,6 +66,16 @@ public final class BrowserBridgeClient {
         return statusMessage;
     }
 
+    /** Most recent poll-loop iteration time (ms since epoch), 0 if never. */
+    public long getLastPollAtMs() {
+        return lastPollAtMs;
+    }
+
+    /** True while a bridge loop is supposed to be running (config was ready). */
+    public boolean isRunning() {
+        return running;
+    }
+
     public synchronized void startOrReload() {
         stop();
         final BridgeConfig cfg = BridgeConfig.load(appContext, tabIndex);
@@ -72,6 +84,9 @@ public final class BrowserBridgeClient {
             return;
         }
         running = true;
+        // Stamp now so the keep-alive watchdog does not immediately treat a
+        // fresh (re)start as stalled.
+        lastPollAtMs = System.currentTimeMillis();
         if (cfg.hasRelayChannels()) {
             statusMessage = cfg.channelLabel(cfg.mainChannelUrl()) + " へ接続中...";
         } else if (cfg.isNtfyMode()) {
@@ -154,6 +169,7 @@ public final class BrowserBridgeClient {
         }
 
         while (running && !Thread.currentThread().isInterrupted()) {
+            lastPollAtMs = System.currentTimeMillis();
             long now = System.currentTimeMillis();
             long sleepMs = Long.MAX_VALUE;
             for (RelayChannel ch : channels) {
@@ -480,6 +496,7 @@ public final class BrowserBridgeClient {
         }
 
         while (running && !Thread.currentThread().isInterrupted()) {
+            lastPollAtMs = System.currentTimeMillis();
             HttpURLConnection conn = null;
             try {
                 String streamUrl = BridgeConfig.DEFAULT_NTFY_BASE + "/" + cmdTopic + "/json"
@@ -500,6 +517,8 @@ public final class BrowserBridgeClient {
                             new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                         String line;
                         while (running && (line = br.readLine()) != null) {
+                            // Any received line (incl. keepalive) proves the stream lives.
+                            lastPollAtMs = System.currentTimeMillis();
                             if (line.trim().isEmpty()) continue;
                             JSONObject ev = new JSONObject(line);
                             String type = ev.optString("event", "");
@@ -622,6 +641,7 @@ public final class BrowserBridgeClient {
     private void customRelayPollLoop(BridgeConfig cfg) {
         long backoffMs = 2000L;
         while (running && !Thread.currentThread().isInterrupted()) {
+            lastPollAtMs = System.currentTimeMillis();
             try {
                 String pollUrl = cfg.relayUrl + "/poll?tab=" + tabIndex + "&timeout=25";
                 HttpURLConnection conn = (HttpURLConnection) new URL(pollUrl).openConnection();

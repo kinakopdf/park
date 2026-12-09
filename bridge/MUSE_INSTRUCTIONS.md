@@ -1,10 +1,10 @@
-# Muse へそのまま渡す説明文・指示書（パーク v2.7.0 Google Apps Script サーバー不要版）
+# Muse へそのまま渡す説明文・指示書（パーク v2.7.1 Google Apps Script サーバー不要版）
 
 以下をそのまま自分の Muse に渡して使ってください。
 
 ---
 
-## このキット（パーク v2.7.0）の仕組み
+## このキット（パーク v2.7.1）の仕組み
 
 - **サーバー契約不要・新規登録不要・無料・固定 URL** で、あなたの VM（Muse Secure VM）とユーザーのスマホ上の「パーク」をつなぐ自動操作キットです。
 - 中継には、ユーザー自身の Google アカウントで作った **Google Apps Script（`https://script.google.com/macros/s/.../exec`）** を使います。
@@ -14,7 +14,7 @@
 ## 初回セットアップ手順
 
 ### ステップ1：APK をビルドしてユーザーに渡す（Muse が実行）
-- 既存の `kinakopdf/house` の `app/res/`（アイコン）を残したまま、このキットの `app/` を上書きして `./app/build.sh` を実行し、`app/out/house.apk`（versionName 2.7.0）をユーザーに渡してインストールしてもらってください。
+- 既存の `kinakopdf/house` の `app/res/`（アイコン）を残したまま、このキットの `app/` を上書きして `./app/build.sh` を実行し、`app/out/house.apk`（versionName 2.7.1）をユーザーに渡してインストールしてもらってください。
 
 ### ステップ2：ユーザーに Google Apps Script をデプロイしてもらう（初回のみ約2分）
 - 同梱の `gas/Code.gs` をユーザーに渡し、次の手順でウェブアプリ URL を発行してもらってください：
@@ -63,7 +63,7 @@ python3 bridge/house_browser.py --tab 1 scroll 600
 python3 bridge/house_browser.py --tab 1 recipe recipe.json
 ```
 
-- **レシピで番号指定（click_index / type_index）を使うときの注意**：要素番号は `read` を実行した時点で振られます。`open` の直後に番号指定をすると「入力要素が見つかりません」になります。レシピの中では `open → wait → read → 番号指定` の順に、read ステップを挟んでください。文字指定（click_text / type_text）は番号が要らないので、この制約はありません。
+- **レシピで番号指定（click_index / type_index）を使うときの注意**：要素番号は `read` を実行した時点で振られます。`open` の直後に番号指定をすると「入力要素が見つかりません」になります。レシピの中では `open → wait → read → 番号指定` の順に、read ステップを挟んでください。文字指定（click_text / type_text）は番号が要らないので、この制約はありません。画面の作りが変わってもずれにくいので、使える場面では文字指定を優先してください。
 
 ## 安全ルール（必ず守ること）
 - 「購入」「注文確定」「決済」「支払」「送信」「削除」「退会」「解約」などの危険操作はスマホ側のガードで停止し `needsConfirmation: true` が返ります。必ずチャットでユーザーの承認を得てから `--confirm` を付けて再実行してください。

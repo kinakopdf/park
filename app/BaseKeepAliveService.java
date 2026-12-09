@@ -31,6 +31,9 @@ public abstract class BaseKeepAliveService extends Service {
 
     private static final String CHANNEL_ID = "house_keep_alive";
     private static final long HEARTBEAT_MS = 30_000L;
+    /** If the bridge is running but its poll loop has not iterated for this
+     *  long, the heartbeat restarts it (poll-stall watchdog). */
+    private static final long BRIDGE_WATCHDOG_STALE_MS = 90_000L;
 
     private static volatile BrowserBridgeClient activeBridgeClient;
 
@@ -63,6 +66,18 @@ public abstract class BaseKeepAliveService extends Service {
                     muse.evaluateJavascript("void(0);", null);
                 }
                 CookieManager.getInstance().flush();
+            }
+            BrowserBridgeClient bc = bridgeClient;
+            if (bc != null && bc.isRunning()) {
+                long lastPoll = bc.getLastPollAtMs();
+                if (lastPoll > 0L
+                        && System.currentTimeMillis() - lastPoll >= BRIDGE_WATCHDOG_STALE_MS) {
+                    // The poll loop looks stalled (e.g. frozen by power saving
+                    // while this service stayed alive). Restart it.
+                    // startOrReload() re-stamps lastPollAtMs, so this cannot
+                    // fire twice in a row for the same stall.
+                    bc.startOrReload();
+                }
             }
             if (heartbeatHandler != null) {
                 heartbeatHandler.postDelayed(this, HEARTBEAT_MS);
