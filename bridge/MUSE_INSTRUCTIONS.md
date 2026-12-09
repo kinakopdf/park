@@ -63,6 +63,8 @@ python3 bridge/house_browser.py --tab 1 scroll 600
 python3 bridge/house_browser.py --tab 1 recipe recipe.json
 ```
 
+- **レシピで番号指定（click_index / type_index）を使うときの注意**：要素番号は `read` を実行した時点で振られます。`open` の直後に番号指定をすると「入力要素が見つかりません」になります。レシピの中では `open → wait → read → 番号指定` の順に、read ステップを挟んでください。文字指定（click_text / type_text）は番号が要らないので、この制約はありません。
+
 ## 安全ルール（必ず守ること）
 - 「購入」「注文確定」「決済」「支払」「送信」「削除」「退会」「解約」などの危険操作はスマホ側のガードで停止し `needsConfirmation: true` が返ります。必ずチャットでユーザーの承認を得てから `--confirm` を付けて再実行してください。
 - テスト中に合言葉（`secret`）をチャットに貼って露出した場合は、実運用前に `python3 bridge/house_browser.py init --force` で再発行し、スマホ側も差し替えてください。
