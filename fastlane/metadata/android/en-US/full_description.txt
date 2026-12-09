@@ -1,0 +1,10 @@
+Park is a small Android browser dedicated to muse.ai. It has three tabs, and each tab can stay signed in with a different Muse account.
+
+What makes it special: your Muse can operate the browser inside your phone from outside. Opening pages, reading text, tapping buttons and typing text can all be done by simply asking in chat.
+
+Messages travel through a "relay board" that you create with your own accounts - Google Apps Script and/or Cloudflare Workers. Everything is end-to-end encrypted, so even the relay operators cannot read the contents. Your Muse will guide you through the setup.
+
+A relay board and a passphrase need to be set up before use. This app is designed to be set up together with your Muse.
+
+This is an unofficial tool made by an individual, not an official Meta app.
+Source code is available under AGPL-3.0.

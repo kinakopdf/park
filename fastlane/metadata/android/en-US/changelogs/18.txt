@@ -1,0 +1,1 @@
+v2.7.5 - New data reading mode for product-card pages. Relay board rebuilt on Durable Objects: round trips now typically take 1-5 seconds.
