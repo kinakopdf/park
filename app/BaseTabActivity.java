@@ -122,9 +122,28 @@ public abstract class BaseTabActivity extends Activity {
         }
     }
 
+    // Chrome colors, chosen per system dark/light mode in onCreate.
+    // (Dialogs/menus follow the theme; WebView content follows each site.)
+    private int colorRootBg;
+    private int colorToolbarBg;
+    private int colorBarText;
+    private int colorInputBg;
+    private int colorInputText;
+    private int colorHighlight;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        boolean night = (getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        colorRootBg = Color.parseColor(night ? "#1E1A16" : "#F3E9D7");
+        colorToolbarBg = Color.parseColor(night ? "#2A241E" : "#EDE3D2");
+        colorBarText = Color.parseColor(night ? "#E8DCC8" : "#5B4636");
+        colorInputBg = Color.parseColor(night ? "#2A241E" : "#FFFFFF");
+        colorInputText = Color.parseColor(night ? "#F0E6D6" : "#212121");
+        colorHighlight = Color.parseColor(night ? "#4A3B28" : "#E7CD9F");
 
         getWindow().setSoftInputMode(
                 android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
@@ -136,7 +155,7 @@ public abstract class BaseTabActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#F3E9D7"));
+        root.setBackgroundColor(colorRootBg);
 
         // On API 30+, opt into edge-to-edge explicitly so systemBars + ime insets
         // are applied once without double-padding. On API 26-29, standard adjustResize handles it.
@@ -153,7 +172,7 @@ public abstract class BaseTabActivity extends Activity {
             });
         }
 
-        // 1) Compact Keep-Alive status strip (shown only when screen-off keep-alive is ON)
+        // 1) パークブラウザ status strip / single on-off switch (always visible)
         keepAliveBanner = new TextView(this);
         keepAliveBanner.setText("○ パークブラウザ停止中（タップで開始）");
         keepAliveBanner.setTextColor(Color.WHITE);
@@ -305,7 +324,7 @@ public abstract class BaseTabActivity extends Activity {
     private void buildBrowserToolbar(LinearLayout root) {
         browserToolbar = new LinearLayout(this);
         browserToolbar.setOrientation(LinearLayout.VERTICAL);
-        browserToolbar.setBackgroundColor(Color.parseColor("#EDE3D2"));
+        browserToolbar.setBackgroundColor(colorToolbarBg);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -337,7 +356,9 @@ public abstract class BaseTabActivity extends Activity {
         urlInput.setHint("URL または検索語");
         urlInput.setTextSize(13f);
         urlInput.setImeOptions(EditorInfo.IME_ACTION_GO);
-        urlInput.setBackgroundColor(Color.WHITE);
+        urlInput.setBackgroundColor(colorInputBg);
+        urlInput.setTextColor(colorInputText);
+        urlInput.setHintTextColor(Color.parseColor("#9E9E9E"));
         urlInput.setPadding(16, 10, 16, 10);
         urlInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
             @Override
@@ -400,14 +421,14 @@ public abstract class BaseTabActivity extends Activity {
         b.setMinHeight(0);
         b.setMinimumHeight(0);
         b.setBackgroundColor(Color.TRANSPARENT);
-        b.setTextColor(Color.parseColor("#5B4636"));
+        b.setTextColor(colorBarText);
         return b;
     }
 
     private void buildBottomBar(LinearLayout root) {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setBackgroundColor(Color.parseColor("#F3E9D7"));
+        bar.setBackgroundColor(colorRootBg);
         bar.setGravity(Gravity.CENTER_VERTICAL);
 
         for (int i = 1; i <= 3; i++) {
@@ -446,7 +467,7 @@ public abstract class BaseTabActivity extends Activity {
         browserToggleButton.setFocusable(false);
         browserToggleButton.setFocusableInTouchMode(false);
         browserToggleButton.setText("🌐");
-        browserToggleButton.setTextColor(Color.parseColor("#5B4636"));
+        browserToggleButton.setTextColor(colorBarText);
         browserToggleButton.setBackgroundColor(Color.TRANSPARENT);
         browserToggleButton.setLayoutParams(new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.55f));
@@ -462,7 +483,7 @@ public abstract class BaseTabActivity extends Activity {
         menuButton.setFocusableInTouchMode(false);
         menuButton.setText("⋮");
         menuButton.setTextSize(18f);
-        menuButton.setTextColor(Color.parseColor("#5B4636"));
+        menuButton.setTextColor(colorBarText);
         menuButton.setBackgroundColor(Color.TRANSPARENT);
         menuButton.setLayoutParams(new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.45f));
@@ -1207,7 +1228,7 @@ public abstract class BaseTabActivity extends Activity {
         }
         if (browserToggleButton != null) {
             browserToggleButton.setBackgroundColor(
-                    browserMode ? Color.parseColor("#E7CD9F") : Color.TRANSPARENT);
+                    browserMode ? colorHighlight : Color.TRANSPARENT);
         }
         if (keepAliveBanner != null) {
             if (!holder.isKeepAliveEnabled()) {
@@ -1354,12 +1375,12 @@ public abstract class BaseTabActivity extends Activity {
             if (i == tabIndex()) {
                 b.setText("● " + tabName(i));
                 b.setTypeface(null, Typeface.BOLD);
-                b.setTextColor(Color.parseColor("#5B4636"));
-                b.setBackgroundColor(Color.parseColor("#E7CD9F"));
+                b.setTextColor(colorBarText);
+                b.setBackgroundColor(colorHighlight);
             } else {
                 b.setText(tabName(i));
                 b.setTypeface(null, Typeface.NORMAL);
-                b.setTextColor(Color.parseColor("#5B4636"));
+                b.setTextColor(colorBarText);
                 b.setBackgroundColor(Color.TRANSPARENT);
             }
         }

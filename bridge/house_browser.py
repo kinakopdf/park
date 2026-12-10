@@ -520,6 +520,11 @@ def main():
     p_eval = sub.add_parser("eval", help="Evaluate JS (requires opt-in in house settings)")
     p_eval.add_argument("js")
 
+    p_shot = sub.add_parser("screenshot", help="Lightweight diagnostic screenshot (downscaled JPEG, saved to a file)")
+    p_shot.add_argument("--target", choices=["browser", "muse"], default="browser",
+                        help="Which screen to capture (default: browser)")
+    p_shot.add_argument("--out", default="", help="Output JPEG path (default: ./park-screenshot-<time>.jpg)")
+
     p_recipe = sub.add_parser("recipe", help="Run a JSON recipe file in ONE bridge round trip (steps use bridge action names)")
     p_recipe.add_argument("file", help='Recipe JSON: {"steps":[{...}, ...], "stopOnError": true} or a bare steps array')
 
@@ -640,6 +645,8 @@ def main():
         cmd_obj.update({"action": "wait", "ms": args.ms})
     elif args.cmd == "eval":
         cmd_obj.update({"action": "eval", "js": args.js})
+    elif args.cmd == "screenshot":
+        cmd_obj.update({"action": "screenshot", "target": args.target})
     elif args.cmd == "recipe":
         try:
             with open(args.file, encoding="utf-8") as fh:
@@ -674,6 +681,19 @@ def main():
         res = api_request_custom(relay_url, "/cmd", secret, payload=payload, timeout=send_timeout + 10.0)
     else:
         res = send_via_ntfy(args.ntfy_base, secret, args.tab, cmd_obj, timeout=send_timeout)
+
+    if args.cmd == "screenshot" and res.get("ok") and res.get("image"):
+        import base64 as _b64
+        import time as _time
+        out_path = args.out or f"park-screenshot-{int(_time.time())}.jpg"
+        try:
+            data = _b64.b64decode(res.pop("image"))
+            with open(out_path, "wb") as fh:
+                fh.write(data)
+            res["file"] = os.path.abspath(out_path)
+            res["bytes"] = len(data)
+        except Exception as exc:
+            res = {"ok": False, "error": f"画像の保存に失敗しました: {exc}"}
 
     print(json.dumps(res, ensure_ascii=False, indent=2))
     if not res.get("ok", False):

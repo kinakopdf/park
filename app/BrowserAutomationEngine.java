@@ -181,6 +181,8 @@ public final class BrowserAutomationEngine {
                 return handleWait(wv, cmd);
             case "eval":
                 return handleEval(wv, cfg, cmd);
+            case "screenshot":
+                return handleScreenshot(holder, wv, cmd);
             case "run_recipe":
                 return handleRecipe(holder, wv, cfg, cmd);
             default:
@@ -200,6 +202,9 @@ public final class BrowserAutomationEngine {
         String allowed = cfg.allowedDomains;
         if (allowed == null || allowed.trim().isEmpty()) {
             return null;
+        }
+        if ("screenshot".equals(action) && "muse".equals(cmd.optString("target", ""))) {
+            return null; // the Muse view is the operator's own screen
         }
         boolean isOpen = "open".equals(action);
         String targetUrl = isOpen
@@ -238,7 +243,7 @@ public final class BrowserAutomationEngine {
      * Runs a batch of steps inside the phone in one bridge round trip.
      * Each step is a normal command object; a step may carry "expectText",
      * which must appear in the page text before that step runs.
-     * eval / ping / nested run_recipe are not allowed inside recipes.
+     * eval / ping / screenshot / nested run_recipe are not allowed inside recipes.
      * Total recipe time is capped at 150 seconds.
      */
     private static JSONObject handleRecipe(TabWebViewHolder holder, WebView wv, BridgeConfig cfg, JSONObject cmd)
@@ -268,7 +273,7 @@ public final class BrowserAutomationEngine {
                 failedAt = i;
                 break;
             }
-            if (step == null || act.isEmpty() || "run_recipe".equals(act) || "eval".equals(act) || "ping".equals(act)) {
+            if (step == null || act.isEmpty() || "run_recipe".equals(act) || "eval".equals(act) || "ping".equals(act) || "screenshot".equals(act)) {
                 s.put("ok", false);
                 s.put("error", "レシピ内で使えない action です: " + act);
                 summaries.put(s);
@@ -684,6 +689,99 @@ public final class BrowserAutomationEngine {
         res.put("ok", true);
         res.put("rawResult", raw != null ? raw : "null");
         return res;
+    }
+
+    /**
+     * Lightweight diagnostic screenshot: the WebView's currently rendered
+     * content, downscaled and JPEG-compressed to fit the relay result cap
+     * (encrypted envelope must stay under ~95k chars, so the JPEG binary is
+     * capped at 42KB). Captures only what has actually been drawn; a page
+     * that was never brought to the foreground may come out blank or stale.
+     * target: "browser" (default) or "muse".
+     */
+    private static final int SCREENSHOT_MAX_JPEG_BYTES = 42 * 1024;
+
+    private static JSONObject handleScreenshot(TabWebViewHolder holder, WebView browserWv,
+                                               JSONObject cmd) throws Exception {
+        final boolean museTarget = "muse".equals(cmd.optString("target", ""));
+        final WebView wv = museTarget ? holder.getMuseWebView() : browserWv;
+        if (wv == null) {
+            return err("対象の画面が初期化されていません");
+        }
+        final AtomicReference<android.graphics.Bitmap> shotRef = new AtomicReference<>();
+        final AtomicReference<String> urlRef = new AtomicReference<>("");
+        final AtomicReference<String> titleRef = new AtomicReference<>("");
+        runOnMainSync(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    int w = wv.getWidth();
+                    int h = wv.getHeight();
+                    if (w <= 0 || h <= 0) return;
+                    android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
+                            w, h, android.graphics.Bitmap.Config.ARGB_8888);
+                    android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
+                    wv.draw(canvas);
+                    shotRef.set(bmp);
+                    urlRef.set(wv.getUrl() != null ? wv.getUrl() : "");
+                    titleRef.set(wv.getTitle() != null ? wv.getTitle() : "");
+                } catch (Exception ignored) {
+                }
+            }
+        });
+        android.graphics.Bitmap shot = shotRef.get();
+        if (shot == null) {
+            return err("画面を撮影できませんでした（まだ描画されていない可能性があります）");
+        }
+        try {
+            int[] widths = new int[]{720, 600, 480, 400, 320};
+            int[] qualities = new int[]{70, 55, 40};
+            byte[] best = null;
+            int bestW = 0;
+            int bestH = 0;
+            outer:
+            for (int targetW : widths) {
+                if (targetW >= shot.getWidth() && targetW != widths[0]) continue;
+                int targetH = Math.max(1,
+                        (int) Math.round((double) shot.getHeight() * targetW / shot.getWidth()));
+                android.graphics.Bitmap scaled = targetW >= shot.getWidth()
+                        ? shot
+                        : android.graphics.Bitmap.createScaledBitmap(shot, targetW, targetH, true);
+                for (int q : qualities) {
+                    java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                    scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, baos);
+                    byte[] bytes = baos.toByteArray();
+                    if (best == null || bytes.length < best.length) {
+                        best = bytes;
+                        bestW = scaled.getWidth();
+                        bestH = scaled.getHeight();
+                    }
+                    if (bytes.length <= SCREENSHOT_MAX_JPEG_BYTES) {
+                        best = bytes;
+                        bestW = scaled.getWidth();
+                        bestH = scaled.getHeight();
+                        break outer;
+                    }
+                }
+                if (scaled != shot) scaled.recycle();
+            }
+            if (best == null || best.length > SCREENSHOT_MAX_JPEG_BYTES) {
+                return err("画像を上限サイズ（42KB）に収められませんでした");
+            }
+            JSONObject res = new JSONObject();
+            res.put("ok", true);
+            res.put("target", museTarget ? "muse" : "browser");
+            res.put("url", urlRef.get());
+            res.put("title", titleRef.get());
+            res.put("width", bestW);
+            res.put("height", bestH);
+            res.put("bytes", best.length);
+            res.put("image", android.util.Base64.encodeToString(
+                    best, android.util.Base64.NO_WRAP));
+            return res;
+        } finally {
+            shot.recycle();
+        }
     }
 
     private static JSONObject getUrlAndTitle(final WebView wv) throws Exception {

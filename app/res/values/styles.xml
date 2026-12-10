@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Light theme (default). Dark variants live in values-night. -->
+    <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar" />
+    <style name="AppDialogTheme" parent="@android:style/Theme.Material.Light.Dialog.NoActionBar" />
+</resources>

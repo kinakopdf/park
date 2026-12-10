@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark theme, applied automatically when the system is in dark mode. -->
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar" />
+    <style name="AppDialogTheme" parent="@android:style/Theme.Material.Dialog.NoActionBar" />
+</resources>
