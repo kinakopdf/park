@@ -74,6 +74,9 @@ public abstract class BaseTabActivity extends Activity {
 
     private static final String DEFAULT_BROWSER_URL = "https://www.google.com/";
 
+    /** Extra key ShareReceiverActivity uses to hand a shared URL to a tab. */
+    public static final String EXTRA_OPEN_URL = "park_open_url";
+
     private TabWebViewHolder holder;
     private WebView museWebView;
     private WebView browserWebView;
@@ -216,6 +219,36 @@ public abstract class BaseTabActivity extends Activity {
         }
 
         syncUiState();
+
+        // A URL may have been handed over from the share sheet (cold start).
+        handleSharedUrl(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        // singleTask: a share-sheet handover while this tab already exists
+        // arrives here instead of onCreate().
+        handleSharedUrl(intent);
+    }
+
+    /**
+     * Opens a URL handed over via the system share sheet
+     * (ShareReceiverActivity) in this tab's in-app browser.
+     * Only http/https URLs are accepted; every other scheme
+     * (javascript:, file:, content:, ...) is dropped. The extra is
+     * consumed so a recreation cannot load the same URL twice.
+     */
+    private void handleSharedUrl(Intent intent) {
+        if (intent == null) return;
+        String url = intent.getStringExtra(EXTRA_OPEN_URL);
+        if (url == null) return;
+        intent.removeExtra(EXTRA_OPEN_URL);
+        if (url.regionMatches(true, 0, "https://", 0, 8)
+                || url.regionMatches(true, 0, "http://", 0, 7)) {
+            openInAppBrowser(url);
+        }
     }
 
     private void buildBrowserToolbar(LinearLayout root) {
