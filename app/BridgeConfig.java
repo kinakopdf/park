@@ -28,16 +28,28 @@ public final class BridgeConfig {
     public final boolean allowEval;
     public final String gasUrl;
     public final String workersUrl;
+    /**
+     * Browser compatibility mode: strip "; wv" from the in-app browser's
+     * User-Agent so sites that reject embedded WebViews (notably Google
+     * sign-in) treat it like Chrome. Default ON.
+     */
+    public final boolean uaCompat;
 
     public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval) {
-        this(enabled, relayUrl, token, allowEval, "", "");
+        this(enabled, relayUrl, token, allowEval, "", "", true);
     }
 
     public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval,
                         String gasUrl, String workersUrl) {
+        this(enabled, relayUrl, token, allowEval, gasUrl, workersUrl, true);
+    }
+
+    public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval,
+                        String gasUrl, String workersUrl, boolean uaCompat) {
         this.enabled = enabled;
         this.token = token != null ? token.trim() : "";
         this.allowEval = allowEval;
+        this.uaCompat = uaCompat;
         String g = normalizeUrl(gasUrl);
         String w = normalizeUrl(workersUrl);
         String r = normalizeUrl(relayUrl);
@@ -62,6 +74,11 @@ public final class BridgeConfig {
             return false;
         }
         return u.contains(".workers.dev/") || u.endsWith(".workers.dev");
+    }
+
+    public BridgeConfig withUaCompat(boolean value) {
+        return new BridgeConfig(enabled, relayUrl, token, allowEval,
+                gasUrl, workersUrl, value);
     }
 
     public boolean isGasMode() {
@@ -149,7 +166,8 @@ public final class BridgeConfig {
         boolean allowEval = "true".equals(p.getProperty("allowEval", "false"));
         String gas = p.getProperty("gasUrl", "");
         String workers = p.getProperty("workersUrl", "");
-        return new BridgeConfig(enabled, url, token, allowEval, gas, workers);
+        boolean uaCompat = !"false".equals(p.getProperty("uaCompat", "true"));
+        return new BridgeConfig(enabled, url, token, allowEval, gas, workers, uaCompat);
     }
 
     public static void save(Context ctx, int tabIndex, BridgeConfig cfg) {
@@ -163,6 +181,7 @@ public final class BridgeConfig {
         p.setProperty("allowEval", cfg.allowEval ? "true" : "false");
         p.setProperty("gasUrl", cfg.gasUrl);
         p.setProperty("workersUrl", cfg.workersUrl);
+        p.setProperty("uaCompat", cfg.uaCompat ? "true" : "false");
         try {
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 p.store(out, "House bridge config tab" + tabIndex);

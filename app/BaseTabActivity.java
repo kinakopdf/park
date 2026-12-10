@@ -836,6 +836,7 @@ public abstract class BaseTabActivity extends Activity {
         final int ID_CHROME = 4;
         final int ID_RENAME = 5;
         final int ID_BRIDGE = 6;
+        final int ID_UA_COMPAT = 7;
 
         popup.getMenu().add(0, ID_RELOAD, 0, "再読込");
         popup.getMenu().add(0, ID_KEEP_ALIVE, 1,
@@ -843,9 +844,13 @@ public abstract class BaseTabActivity extends Activity {
                         ? "画面オフ常駐: ON（タップで停止）"
                         : "画面オフ常駐: OFF（タップで開始）");
         popup.getMenu().add(0, ID_BRIDGE, 2, "自動操作ブリッジ設定（Muse VM連携）");
-        popup.getMenu().add(0, ID_BATTERY, 3, "バッテリー最適化を除外（Doze対策）");
-        popup.getMenu().add(0, ID_CHROME, 4, "現在のページを外部ブラウザで開く");
-        popup.getMenu().add(0, ID_RENAME, 5, "このタブの名前を変更");
+        popup.getMenu().add(0, ID_UA_COMPAT, 3,
+                BridgeConfig.load(this, tabIndex()).uaCompat
+                        ? "ブラウザ互換モード: ON（Googleログイン対策）"
+                        : "ブラウザ互換モード: OFF（タップでON）");
+        popup.getMenu().add(0, ID_BATTERY, 4, "バッテリー最適化を除外（Doze対策）");
+        popup.getMenu().add(0, ID_CHROME, 5, "現在のページを外部ブラウザで開く");
+        popup.getMenu().add(0, ID_RENAME, 6, "このタブの名前を変更");
 
         popup.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
             @Override
@@ -871,6 +876,23 @@ public abstract class BaseTabActivity extends Activity {
                     case ID_BRIDGE:
                         showBridgeConfigDialog();
                         return true;
+                    case ID_UA_COMPAT: {
+                        BridgeConfig cur = BridgeConfig.load(
+                                BaseTabActivity.this, tabIndex());
+                        BridgeConfig next = cur.withUaCompat(!cur.uaCompat);
+                        BridgeConfig.save(BaseTabActivity.this, tabIndex(), next);
+                        holder.applyBrowserUserAgent(browserWebView);
+                        if (browserWebView != null
+                                && browserWebView.getUrl() != null
+                                && !browserWebView.getUrl().isEmpty()) {
+                            browserWebView.reload();
+                        }
+                        Toast.makeText(BaseTabActivity.this, next.uaCompat
+                                ? "ブラウザ互換モードを ON にしました（Google ログイン対策）"
+                                : "ブラウザ互換モードを OFF にしました（標準の UA に戻しました）",
+                                Toast.LENGTH_SHORT).show();
+                        return true;
+                    }
                     case ID_RENAME:
                         showRenameDialog(tabIndex());
                         return true;
@@ -1007,10 +1029,12 @@ public abstract class BaseTabActivity extends Activity {
                         BridgeConfig next;
                         if (gasUrl.isEmpty() && workersUrl.isEmpty() && !current.hasRelayChannels()) {
                             // No relay channels before or now: keep the legacy single-URL config (ntfy / custom relay).
-                            next = new BridgeConfig(enabled, current.relayUrl, tok, allowEval);
+                            next = new BridgeConfig(enabled, current.relayUrl, tok, allowEval,
+                                    "", "", current.uaCompat);
                         } else {
                             BridgeConfig tmp = new BridgeConfig(enabled, "", tok, allowEval, gasUrl, workersUrl);
-                            next = new BridgeConfig(enabled, tmp.mainChannelUrl(), tok, allowEval, gasUrl, workersUrl);
+                            next = new BridgeConfig(enabled, tmp.mainChannelUrl(), tok, allowEval,
+                                    gasUrl, workersUrl, current.uaCompat);
                         }
                         BridgeConfig.save(BaseTabActivity.this, tabIndex(), next);
                         if (enabled) {

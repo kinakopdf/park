@@ -35,6 +35,7 @@ public final class TabWebViewHolder {
     private static boolean suffixSet;
 
     private final int tabIndex;
+    private final Context appContext;
     private final MutableContextWrapper museContextWrapper;
     private final MutableContextWrapper browserContextWrapper;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -51,14 +52,33 @@ public final class TabWebViewHolder {
     private long lastMuseRecreateMs;
     private long lastBrowserRecreateMs;
 
-    private TabWebViewHolder(Context appContext, int tabIndex) {
+    private TabWebViewHolder(Context context, int tabIndex) {
         this.tabIndex = tabIndex;
         ensureDataDirectorySuffix(tabIndex);
-        Context app = appContext.getApplicationContext();
+        Context app = context.getApplicationContext();
+        this.appContext = app;
         this.museContextWrapper = new MutableContextWrapper(app);
         this.browserContextWrapper = new MutableContextWrapper(app);
         this.museWebView = createConfiguredWebView(museContextWrapper);
         this.browserWebView = createConfiguredWebView(browserContextWrapper);
+        applyBrowserUserAgent(browserWebView);
+    }
+
+    /**
+     * Applies the browser compatibility User-Agent (see BridgeConfig.uaCompat):
+     * the default WebView UA with "; wv" removed, or the untouched default
+     * when the toggle is OFF. Called at creation, after renderer-death
+     * recreation, and when the user flips the toggle.
+     */
+    public void applyBrowserUserAgent(WebView wv) {
+        if (wv == null) return;
+        BridgeConfig cfg = BridgeConfig.load(appContext, tabIndex);
+        if (cfg.uaCompat) {
+            String ua = WebSettings.getDefaultUserAgent(appContext);
+            wv.getSettings().setUserAgentString(ua.replace("; wv", ""));
+        } else {
+            wv.getSettings().setUserAgentString(null);
+        }
     }
 
     public static synchronized TabWebViewHolder getOrCreate(Context context, int tabIndex) {
@@ -236,6 +256,9 @@ public final class TabWebViewHolder {
 
         WebView fresh = createConfiguredWebView(
                 browser ? browserContextWrapper : museContextWrapper);
+        if (browser) {
+            applyBrowserUserAgent(fresh);
+        }
         fresh.setWebViewClient(newHeadlessClient(browser));
         fresh.setWebChromeClient(new WebChromeClient());
         if (browser) {
