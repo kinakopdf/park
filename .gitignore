@@ -3,3 +3,7 @@ app/personal.keystore
 *.keystore
 __pycache__/
 *.pyc
+app/.keystore.pass
+bridge/.house_bridge_config.json
+bridge/.house_config.json
+bridge/.house_state.json

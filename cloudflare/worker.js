@@ -91,7 +91,12 @@ export class ParkRoom {
         this.queues = q && typeof q === "object" ? q : {};
         this.seen = s && typeof s === "object" ? s : {};
         this.seenPersisted = { ...this.seen };
-      })();
+      })().catch((e) => {
+        // A failed first load must not poison every later request:
+        // forget the failed promise so the next request retries.
+        this.initPromise = null;
+        throw e;
+      });
     }
     await this.initPromise;
   }

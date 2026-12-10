@@ -296,6 +296,7 @@ public final class BrowserBridgeClient {
             // Finishing a command is activity too: the fast window runs from
             // here, and the CLI is told how long it lasts (epoch seconds).
             lastActivityAnyMs = System.currentTimeMillis();
+            subBoostUntilMs = lastActivityAnyMs + SUB_BOOST_WINDOW_MS;
 
             JSONObject envelope = new JSONObject();
             envelope.put("id", cmdId);

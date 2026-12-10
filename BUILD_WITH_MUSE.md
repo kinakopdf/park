@@ -156,8 +156,8 @@ python3 bridge/house_browser.py init --workers-url "https://<名前>.<サブド�
   worker.js は空の見回りでは書き込まないよう作ってあり、通常の使い方では
   枠に収まります。枠を超えると課金ではなくエラーになり、GAS 予備が受けます。
 - ダッシュボードのバインディング追加がうまくいかない場合は、Cloudflare 公式の
-  cf コマンドでデプロイする方法もあります（`cloudflare.config.ts` で
-  Durable Objects のバインディングと SQLite ストレージを指定して
+  cf コマンドでデプロイする方法もあります（同梱のひな形
+  `cloudflare/cloudflare.config.ts` の Worker 名を自分のものに書き換えて
   `cf deploy`。作者環境ではこの方法で検証済みです）。
 - KV で運用したい場合は `cloudflare/worker-kv.js`（旧版）を使ってください。
   その場合は KV の名前空間を作成し、変数名 `PARK_KV` に紐付けます。
