@@ -4,7 +4,9 @@ import android.content.Context;
 import android.content.MutableContextWrapper;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -24,6 +26,11 @@ public final class TabWebViewHolder {
         void onKeepAliveStateChanged(boolean enabled);
     }
 
+    /** Notified (on the UI thread) after a dead-renderer WebView was replaced. */
+    public interface WebViewRecreatedListener {
+        void onWebViewRecreated(boolean browser);
+    }
+
     private static TabWebViewHolder instance;
     private static boolean suffixSet;
 
@@ -37,6 +44,12 @@ public final class TabWebViewHolder {
     private volatile boolean keepAliveEnabled;
     private boolean browserVisible;
     private KeepAliveStateListener stateListener;
+    private WebViewRecreatedListener recreatedListener;
+    // Last known URLs, used to restore a view after its renderer dies.
+    private String lastMuseUrl;
+    private String lastBrowserUrl;
+    private long lastMuseRecreateMs;
+    private long lastBrowserRecreateMs;
 
     private TabWebViewHolder(Context appContext, int tabIndex) {
         this.tabIndex = tabIndex;
@@ -139,6 +152,110 @@ public final class TabWebViewHolder {
         this.browserVisible = visible;
     }
 
+    public void setWebViewRecreatedListener(WebViewRecreatedListener listener) {
+        this.recreatedListener = listener;
+    }
+
+    /** Remembers the current page so a renderer crash can restore it. */
+    public void noteUrl(boolean browser, String url) {
+        if (url == null) return;
+        if (!url.startsWith("https://") && !url.startsWith("http://")) return;
+        if (browser) {
+            lastBrowserUrl = url;
+        } else {
+            lastMuseUrl = url;
+        }
+    }
+
+    /**
+     * Client used while no Activity is attached (keep-alive headless state).
+     * Must still recover from renderer death, otherwise Android kills the
+     * whole tab process (bridge included) when the renderer goes away.
+     */
+    public WebViewClient newHeadlessClient(final boolean browser) {
+        return new WebViewClient() {
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                handleRenderProcessGone(browser, view);
+                return true;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                noteUrl(browser, url);
+            }
+        };
+    }
+
+    /**
+     * Renderer process died (crash or system memory reclaim). The dead
+     * WebView is unusable: destroy it, create a fresh one with the same
+     * session, restore the last page, and let the Activity (if alive)
+     * swap it into its layout. Returning true from onRenderProcessGone
+     * keeps this tab process (and the bridge) alive.
+     * Must be called on the UI thread (onRenderProcessGone is).
+     */
+    public void handleRenderProcessGone(boolean browser, WebView dead) {
+        long now = System.currentTimeMillis();
+        long lastRecreate = browser ? lastBrowserRecreateMs : lastMuseRecreateMs;
+        // A page that kills the renderer repeatedly must not loop forever:
+        // on a rapid second death, recreate blank instead of restoring.
+        boolean rapidRepeat = now - lastRecreate < 60_000;
+        if (browser) {
+            lastBrowserRecreateMs = now;
+        } else {
+            lastMuseRecreateMs = now;
+        }
+
+        String restoreUrl = null;
+        if (!rapidRepeat) {
+            try {
+                restoreUrl = dead != null ? dead.getUrl() : null;
+            } catch (Exception ignored) {
+            }
+            if (restoreUrl == null
+                    || (!restoreUrl.startsWith("https://")
+                        && !restoreUrl.startsWith("http://"))) {
+                restoreUrl = browser ? lastBrowserUrl : lastMuseUrl;
+            }
+        }
+        if (!browser && restoreUrl == null && !rapidRepeat) {
+            restoreUrl = "https://muse.ai/";
+        }
+
+        if (dead != null) {
+            if (dead.getParent() instanceof ViewGroup) {
+                ((ViewGroup) dead.getParent()).removeView(dead);
+            }
+            try {
+                dead.destroy();
+            } catch (Exception ignored) {
+            }
+        }
+
+        WebView fresh = createConfiguredWebView(
+                browser ? browserContextWrapper : museContextWrapper);
+        fresh.setWebViewClient(newHeadlessClient(browser));
+        fresh.setWebChromeClient(new WebChromeClient());
+        if (browser) {
+            browserWebView = fresh;
+        } else {
+            museWebView = fresh;
+            // If we restore now, the next Activity must not load again.
+            // If we skipped (crash loop), let the next Activity load muse.ai.
+            museLoaded = restoreUrl != null;
+        }
+        if (restoreUrl != null) {
+            fresh.loadUrl(restoreUrl);
+        }
+
+        WebViewRecreatedListener listener = recreatedListener;
+        if (listener != null) {
+            listener.onWebViewRecreated(browser);
+        }
+    }
+
     public void attachContext(Context activityContext) {
         museContextWrapper.setBaseContext(activityContext);
         browserContextWrapper.setBaseContext(activityContext);
@@ -150,16 +267,17 @@ public final class TabWebViewHolder {
      */
     public void detachFromActivity(Context appContext) {
         this.stateListener = null;
+        this.recreatedListener = null;
         Context app = appContext.getApplicationContext();
         museContextWrapper.setBaseContext(app);
         browserContextWrapper.setBaseContext(app);
         if (museWebView != null) {
-            museWebView.setWebViewClient(new WebViewClient());
+            museWebView.setWebViewClient(newHeadlessClient(false));
             museWebView.setWebChromeClient(new WebChromeClient());
             museWebView.setDownloadListener(null);
         }
         if (browserWebView != null) {
-            browserWebView.setWebViewClient(new WebViewClient());
+            browserWebView.setWebViewClient(newHeadlessClient(true));
             browserWebView.setWebChromeClient(new WebChromeClient());
             browserWebView.setDownloadListener(null);
         }

@@ -30,6 +30,7 @@ import android.view.inputmethod.EditorInfo;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -193,6 +194,34 @@ public abstract class BaseTabActivity extends Activity {
                 if (!isFinishing() && !isDestroyed()) {
                     syncUiState();
                 }
+            }
+        });
+
+        // If a renderer dies, the holder has already created a fresh WebView
+        // and started restoring the page; swap it into the layout here.
+        holder.setWebViewRecreatedListener(new TabWebViewHolder.WebViewRecreatedListener() {
+            @Override
+            public void onWebViewRecreated(boolean browser) {
+                if (isFinishing() || isDestroyed()) return;
+                if (browser) {
+                    browserWebView = holder.getBrowserWebView();
+                    detachFromParent(browserWebView);
+                    webContainer.addView(browserWebView, new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT));
+                    configureBrowserWebView();
+                } else {
+                    museWebView = holder.getMuseWebView();
+                    detachFromParent(museWebView);
+                    webContainer.addView(museWebView, new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT));
+                    configureMuseWebView();
+                }
+                syncUiState();
+                Toast.makeText(BaseTabActivity.this,
+                        "画面の描画が落ちたため復旧しました",
+                        Toast.LENGTH_SHORT).show();
             }
         });
 
@@ -457,6 +486,20 @@ public abstract class BaseTabActivity extends Activity {
                 openExternalUri(uri);
                 return true;
             }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                holder.noteUrl(false, url);
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                // Holder replaces the dead view and restores the page;
+                // returning true keeps this tab process alive.
+                holder.handleRenderProcessGone(false, view);
+                return true;
+            }
         });
         museWebView.setWebChromeClient(createSharedChromeClient(false));
         museWebView.setDownloadListener(createDownloadListener());
@@ -487,13 +530,21 @@ public abstract class BaseTabActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                holder.noteUrl(true, url);
                 syncBrowserAddressBar(url);
             }
 
             @Override
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 super.doUpdateVisitedHistory(view, url, isReload);
+                holder.noteUrl(true, url);
                 syncBrowserAddressBar(url);
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                holder.handleRenderProcessGone(true, view);
+                return true;
             }
         });
         browserWebView.setWebChromeClient(createSharedChromeClient(true));
