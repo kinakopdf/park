@@ -155,26 +155,22 @@ public abstract class BaseTabActivity extends Activity {
 
         // 1) Compact Keep-Alive status strip (shown only when screen-off keep-alive is ON)
         keepAliveBanner = new TextView(this);
-        keepAliveBanner.setText("● バックグラウンド常駐 ON（画面オフでも動作維持）");
+        keepAliveBanner.setText("○ パークブラウザ停止中（タップで開始）");
         keepAliveBanner.setTextColor(Color.WHITE);
         keepAliveBanner.setBackgroundColor(Color.parseColor("#2E7D32"));
         keepAliveBanner.setTextSize(11f);
         keepAliveBanner.setGravity(Gravity.CENTER);
         keepAliveBanner.setPadding(12, 4, 12, 4);
-        keepAliveBanner.setVisibility(View.GONE);
+        // The banner is the single パークブラウザ switch: always visible,
+        // tap toggles the keep-alive service (bridge included) on/off.
         keepAliveBanner.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                // One-tap pause/resume of the bridge (keep-alive continues).
-                if (!BridgeConfig.load(BaseTabActivity.this, tabIndex()).isReady()) {
-                    return;
+                if (holder.isKeepAliveEnabled()) {
+                    stopKeepAliveService();
+                } else {
+                    requestStartKeepAlive();
                 }
-                Intent intent = new Intent(BaseTabActivity.this,
-                        serviceClassForTab(tabIndex()));
-                intent.setAction(BaseKeepAliveService.isBridgePaused()
-                        ? BaseKeepAliveService.ACTION_RESUME_BRIDGE
-                        : BaseKeepAliveService.ACTION_PAUSE_BRIDGE);
-                startService(intent);
             }
         });
         root.addView(keepAliveBanner, new LinearLayout.LayoutParams(
@@ -857,7 +853,6 @@ public abstract class BaseTabActivity extends Activity {
     private void showActionMenu(View anchor) {
         PopupMenu popup = new PopupMenu(this, anchor);
         final int ID_RELOAD = 1;
-        final int ID_KEEP_ALIVE = 2;
         final int ID_BATTERY = 3;
         final int ID_CHROME = 4;
         final int ID_RENAME = 5;
@@ -866,19 +861,15 @@ public abstract class BaseTabActivity extends Activity {
         final int ID_AUDIT = 8;
 
         popup.getMenu().add(0, ID_RELOAD, 0, "再読込");
-        popup.getMenu().add(0, ID_KEEP_ALIVE, 1,
-                holder.isKeepAliveEnabled()
-                        ? "画面オフ常駐: ON（タップで停止）"
-                        : "画面オフ常駐: OFF（タップで開始）");
-        popup.getMenu().add(0, ID_BRIDGE, 2, "自動操作ブリッジ設定（Muse VM連携）");
-        popup.getMenu().add(0, ID_UA_COMPAT, 3,
+        popup.getMenu().add(0, ID_BRIDGE, 1, "自動操作ブリッジ設定（Muse VM連携）");
+        popup.getMenu().add(0, ID_UA_COMPAT, 2,
                 BridgeConfig.load(this, tabIndex()).uaCompat
                         ? "ブラウザ互換モード: ON（Googleログイン対策）"
                         : "ブラウザ互換モード: OFF（タップでON）");
-        popup.getMenu().add(0, ID_BATTERY, 4, "バッテリー最適化を除外（Doze対策）");
-        popup.getMenu().add(0, ID_CHROME, 5, "現在のページを外部ブラウザで開く");
-        popup.getMenu().add(0, ID_AUDIT, 6, "操作履歴（監査ログ）");
-        popup.getMenu().add(0, ID_RENAME, 7, "このタブの名前を変更");
+        popup.getMenu().add(0, ID_BATTERY, 3, "バッテリー最適化を除外（Doze対策）");
+        popup.getMenu().add(0, ID_CHROME, 4, "現在のページを外部ブラウザで開く");
+        popup.getMenu().add(0, ID_AUDIT, 5, "操作履歴（監査ログ）");
+        popup.getMenu().add(0, ID_RENAME, 6, "このタブの名前を変更");
 
         popup.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
             @Override
@@ -887,13 +878,6 @@ public abstract class BaseTabActivity extends Activity {
                     case ID_RELOAD:
                         WebView active = holder.isBrowserVisible() ? browserWebView : museWebView;
                         if (active != null) active.reload();
-                        return true;
-                    case ID_KEEP_ALIVE:
-                        if (holder.isKeepAliveEnabled()) {
-                            stopKeepAliveService();
-                        } else {
-                            requestStartKeepAlive();
-                        }
                         return true;
                     case ID_BATTERY:
                         requestIgnoreBatteryOptimizations();
@@ -957,7 +941,7 @@ public abstract class BaseTabActivity extends Activity {
             holder.setKeepAliveEnabled(false);
             syncUiState();
             Toast.makeText(this,
-                    "OSの制限により常駐を開始できませんでした（時間をおいて再度お試しください）",
+                    "OSの制限によりパークブラウザを開始できませんでした（時間をおいて再度お試しください）",
                     Toast.LENGTH_LONG).show();
             return;
         }
@@ -965,7 +949,7 @@ public abstract class BaseTabActivity extends Activity {
         holder.keepWebViewsRunning();
         syncUiState();
         Toast.makeText(this,
-                "画面オフ常駐を ON にしました（通知からいつでも停止できます）",
+                "パークブラウザを開始しました（通知からいつでも停止できます）",
                 Toast.LENGTH_SHORT).show();
     }
 
@@ -975,7 +959,7 @@ public abstract class BaseTabActivity extends Activity {
         startService(intent);
         holder.setKeepAliveEnabled(false);
         syncUiState();
-        Toast.makeText(this, "画面オフ常駐を OFF にしました", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "パークブラウザを停止しました", Toast.LENGTH_SHORT).show();
     }
 
     private void showAuditLogDialog() {
@@ -1002,6 +986,42 @@ public abstract class BaseTabActivity extends Activity {
                 .show();
     }
 
+    /**
+     * Parses a one-line bridge config import:
+     *   park1:<token>|<gasUrl>|<workersUrl>
+     * (either URL may be empty). A JSON object with token/gas/workers keys
+     * is also accepted. Returns {token, gasUrl, workersUrl} or null.
+     */
+    private static String[] parseImportLine(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        String token = "";
+        String gas = "";
+        String workers = "";
+        try {
+            if (raw.startsWith("park1:")) {
+                String[] parts = raw.substring("park1:".length()).split("\\|", -1);
+                if (parts.length < 1 || parts.length > 3) return null;
+                token = parts[0].trim();
+                if (parts.length > 1) gas = parts[1].trim();
+                if (parts.length > 2) workers = parts[2].trim();
+            } else if (raw.startsWith("{")) {
+                org.json.JSONObject o = new org.json.JSONObject(raw);
+                token = o.optString("token", o.optString("secret", "")).trim();
+                gas = o.optString("gas", o.optString("gasUrl", "")).trim();
+                workers = o.optString("workers", o.optString("workersUrl", "")).trim();
+            } else {
+                return null;
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        if (token.length() < 16) return null;
+        if (!gas.isEmpty() && !gas.startsWith("https://")) return null;
+        if (!workers.isEmpty() && !workers.startsWith("https://")) return null;
+        if (gas.isEmpty() && workers.isEmpty()) return null;
+        return new String[]{token, gas, workers};
+    }
+
     private void showBridgeConfigDialog() {
         BridgeConfig current = BridgeConfig.load(this, tabIndex());
 
@@ -1023,8 +1043,17 @@ public abstract class BaseTabActivity extends Activity {
         modeView.setPadding(0, 0, 0, 16);
         box.addView(modeView);
 
+        final EditText inputImport = new EditText(this);
+        inputImport.setSingleLine(true);
+        inputImport.setHint("設定を一括インポート（Muse が出した1行を貼り付け）");
+        box.addView(inputImport);
+
+        final Button importButton = new Button(this);
+        importButton.setText("貼り付けた1行を読み込む");
+        box.addView(importButton);
+
         final CheckBox cbEnable = new CheckBox(this);
-        cbEnable.setText("自動操作ブリッジを有効化（画面オフ常駐を自動ON）");
+        cbEnable.setText("自動操作ブリッジを有効化（パークブラウザを自動開始）");
         cbEnable.setChecked(current.enabled);
         box.addView(cbEnable);
 
@@ -1056,6 +1085,28 @@ public abstract class BaseTabActivity extends Activity {
         inputAllowedDomains.setHint("操作を許可するドメイン（任意・カンマ区切り、空欄=制限なし）");
         inputAllowedDomains.setText(current.allowedDomains);
         box.addView(inputAllowedDomains);
+
+        importButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String[] parsed = parseImportLine(
+                        inputImport.getText().toString().trim());
+                if (parsed == null) {
+                    Toast.makeText(BaseTabActivity.this,
+                            "読み込めませんでした。Muse が出した1行（park1:...）を"
+                                    + "そのまま貼り付けてください",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                inputToken.setText(parsed[0]);
+                inputGasUrl.setText(parsed[1]);
+                inputWorkersUrl.setText(parsed[2]);
+                cbEnable.setChecked(true);
+                Toast.makeText(BaseTabActivity.this,
+                        "読み込みました。内容を確認して「保存」を押してください",
+                        Toast.LENGTH_LONG).show();
+            }
+        });
 
         new AlertDialog.Builder(this)
                 .setTitle("自動操作ブリッジ設定（タブ" + tabIndex() + "）")
@@ -1159,22 +1210,18 @@ public abstract class BaseTabActivity extends Activity {
                     browserMode ? Color.parseColor("#E7CD9F") : Color.TRANSPARENT);
         }
         if (keepAliveBanner != null) {
-            boolean keepAlive = holder.isKeepAliveEnabled();
-            keepAliveBanner.setVisibility(keepAlive ? View.VISIBLE : View.GONE);
-            if (keepAlive) {
-                if (!BridgeConfig.load(this, tabIndex()).isReady()) {
-                    keepAliveBanner.setText("● バックグラウンド常駐 ON（画面オフでも動作維持）");
-                    keepAliveBanner.setBackgroundColor(Color.parseColor("#2E7D32"));
-                } else if (BaseKeepAliveService.isBridgePaused()) {
-                    keepAliveBanner.setText("⏸ ブリッジ一時停止中（タップで再開）");
-                    keepAliveBanner.setBackgroundColor(Color.parseColor("#E65100"));
-                } else {
-                    String lastOp = BaseKeepAliveService.getLastOperationSummary();
-                    keepAliveBanner.setText(lastOp != null
-                            ? "● 常駐ON｜直近 " + lastOp + "（タップで一時停止）"
-                            : "● 常駐ON｜ブリッジ待機中（タップで一時停止）");
-                    keepAliveBanner.setBackgroundColor(Color.parseColor("#2E7D32"));
-                }
+            if (!holder.isKeepAliveEnabled()) {
+                keepAliveBanner.setText("○ パークブラウザ停止中（タップで開始）");
+                keepAliveBanner.setBackgroundColor(Color.parseColor("#616161"));
+            } else if (!BridgeConfig.load(this, tabIndex()).isReady()) {
+                keepAliveBanner.setText("● パークブラウザ待機中（タップで停止）");
+                keepAliveBanner.setBackgroundColor(Color.parseColor("#2E7D32"));
+            } else {
+                String lastOp = BaseKeepAliveService.getLastOperationSummary();
+                keepAliveBanner.setText(lastOp != null
+                        ? "● パークブラウザ待機中｜直近 " + lastOp + "（タップで停止）"
+                        : "● パークブラウザ待機中｜自動操作OK（タップで停止）");
+                keepAliveBanner.setBackgroundColor(Color.parseColor("#2E7D32"));
             }
         }
         if (browserMode && urlInput != null && !urlInput.hasFocus() && browserWebView.getUrl() != null) {

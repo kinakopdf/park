@@ -63,9 +63,6 @@ public final class BrowserBridgeClient {
     /** Wall-clock time of the most recent poll-loop iteration (watchdog evidence). */
     private volatile long lastPollAtMs = 0L;
     private volatile String statusMessage = "停止中";
-    /** User-requested pause: poll threads stop, keep-alive continues.
-     *  Survives config reloads; only an explicit resume (or full stop) clears it. */
-    private volatile boolean paused;
     /** e.g. "22:41 read ✓" — last completed command, for banner/notification. */
     private volatile String lastOperationSummary;
     private volatile Runnable operationListener;
@@ -91,10 +88,6 @@ public final class BrowserBridgeClient {
         return running;
     }
 
-    public boolean isPaused() {
-        return paused;
-    }
-
     public String getLastOperationSummary() {
         return lastOperationSummary;
     }
@@ -102,17 +95,6 @@ public final class BrowserBridgeClient {
     /** Called (on a bridge thread) after each completed command. */
     public void setOperationListener(Runnable listener) {
         this.operationListener = listener;
-    }
-
-    public synchronized void setPaused(boolean pause) {
-        if (pause == paused) return;
-        paused = pause;
-        if (pause) {
-            stopThreads();
-            statusMessage = "一時停止中";
-        } else {
-            startOrReload();
-        }
     }
 
     private void recordOperation(String action, boolean ok, String detail) {
@@ -139,10 +121,6 @@ public final class BrowserBridgeClient {
     }
 
     public synchronized void startOrReload() {
-        if (paused) {
-            statusMessage = "一時停止中";
-            return;
-        }
         stopThreads();
         final BridgeConfig cfg = BridgeConfig.load(appContext, tabIndex);
         if (!cfg.isReady()) {
@@ -177,7 +155,6 @@ public final class BrowserBridgeClient {
     }
 
     public synchronized void stop() {
-        paused = false;
         stopThreads();
         statusMessage = "停止中";
     }

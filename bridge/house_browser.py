@@ -553,6 +553,9 @@ def main():
                 "workers-e2ee" if workers_url else
                 "google-apps-script-e2ee" if gas_url else
                 ("custom-relay" if relay_url else "ntfy-e2ee"))
+        import_line = ""
+        if gas_url or workers_url:
+            import_line = f"park1:{sec}|{gas_url}|{workers_url}"
         print(json.dumps({
             "ok": True,
             "mode": mode,
@@ -560,8 +563,9 @@ def main():
             "gasUrl": gas_url,
             "workersUrl": workers_url,
             "secret": sec,
+            "importLine": import_line,
             "configFile": config_path(),
-            "nextStep": "スマホの「パーク」右下 ⋮ → 自動操作ブリッジ設定で、合言葉と GAS URL / Workers URL を入力して ON にしてください。"
+            "nextStep": "スマホの「パーク」右下 ⋮ → 自動操作ブリッジ設定で、importLine の1行を貼り付けて「読み込む」→「保存」してください（合言葉と URL を個別に入力しても構いません）。"
         }, ensure_ascii=False, indent=2))
         return
 

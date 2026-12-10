@@ -27,8 +27,6 @@ public abstract class BaseKeepAliveService extends Service {
     public static final String ACTION_START = "jp.kinako.house.action.START_KEEP_ALIVE";
     public static final String ACTION_STOP = "jp.kinako.house.action.STOP_KEEP_ALIVE";
     public static final String ACTION_RELOAD_BRIDGE = "jp.kinako.house.action.RELOAD_BRIDGE";
-    public static final String ACTION_PAUSE_BRIDGE = "jp.kinako.house.action.PAUSE_BRIDGE";
-    public static final String ACTION_RESUME_BRIDGE = "jp.kinako.house.action.RESUME_BRIDGE";
     public static final String EXTRA_TAB_NAME = "tab_name";
 
     private static final String CHANNEL_ID = "house_keep_alive";
@@ -50,12 +48,7 @@ public abstract class BaseKeepAliveService extends Service {
 
     public static String getCurrentBridgeStatus() {
         BrowserBridgeClient c = activeBridgeClient;
-        return c != null ? c.getStatusMessage() : "未起動（常駐OFF）";
-    }
-
-    public static boolean isBridgePaused() {
-        BrowserBridgeClient c = activeBridgeClient;
-        return c != null && c.isPaused();
+        return c != null ? c.getStatusMessage() : "未起動（パークブラウザ停止中）";
     }
 
     /** e.g. "22:41 read ✓", or null if no command has completed yet. */
@@ -139,18 +132,6 @@ public abstract class BaseKeepAliveService extends Service {
             refreshForegroundNotification();
             return START_STICKY;
         }
-        if (ACTION_PAUSE_BRIDGE.equals(action) || ACTION_RESUME_BRIDGE.equals(action)) {
-            if (bridgeClient != null) {
-                bridgeClient.setPaused(ACTION_PAUSE_BRIDGE.equals(action));
-            }
-            refreshForegroundNotification();
-            TabWebViewHolder holder = TabWebViewHolder.peek();
-            if (holder != null) {
-                holder.notifyBridgeStateChanged();
-            }
-            return START_STICKY;
-        }
-
         String tabName = intent != null ? intent.getStringExtra(EXTRA_TAB_NAME) : null;
         if (tabName == null || tabName.trim().isEmpty()) {
             tabName = "タブ" + tabIndex();
@@ -211,7 +192,7 @@ public abstract class BaseKeepAliveService extends Service {
         PendingIntent openPending = PendingIntent.getActivity(this, 200 + tabIndex(), openIntent, piFlags);
 
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("パーク (" + tabName + ") 常駐を自動停止しました")
+                .setContentTitle("パーク (" + tabName + ") パークブラウザを自動停止しました")
                 .setContentText("OSの連続実行上限に達しました。再開するにはアプリを開いてください")
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setAutoCancel(true)
@@ -255,9 +236,9 @@ public abstract class BaseKeepAliveService extends Service {
         if (nm == null) return;
         NotificationChannel channel = new NotificationChannel(
                 CHANNEL_ID,
-                "バックグラウンド常駐",
+                "パークブラウザ待機",
                 NotificationManager.IMPORTANCE_LOW);
-        channel.setDescription("画面オフ中も Muse・アプリ内ブラウザ・自動操作ブリッジの動作を維持します");
+        channel.setDescription("画面オフ中も Muse・パークブラウザ・自動操作ブリッジの動作を維持します");
         channel.setShowBadge(false);
         nm.createNotificationChannel(channel);
     }
@@ -278,37 +259,19 @@ public abstract class BaseKeepAliveService extends Service {
                 stopPending).build();
 
         BridgeConfig cfg = BridgeConfig.load(getApplicationContext(), tabIndex());
-        boolean paused = bridgeClient != null && bridgeClient.isPaused();
         String lastOp = bridgeClient != null ? bridgeClient.getLastOperationSummary() : null;
-        String contentText;
-        if (!cfg.isReady()) {
-            contentText = "画面オフでもアプリ内ブラウザ・Muse の動作を維持しています";
-        } else if (paused) {
-            contentText = "ブリッジ一時停止中（常駐は継続しています）";
-        } else {
-            contentText = "ブリッジ待機中" + (lastOp != null ? "｜直近 " + lastOp : "");
-        }
+        String contentText = cfg.isReady()
+                ? "Muse の自動操作を待機中" + (lastOp != null ? "｜直近 " + lastOp : "")
+                : "画面オフでもパークブラウザ・Muse の動作を維持しています";
 
-        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("パーク (" + tabName + ") 常駐中")
+        return new Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle("パーク (" + tabName + ") パークブラウザ待機中")
                 .setContentText(contentText)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setOngoing(true)
-                .setContentIntent(openPending);
-        if (cfg.isReady()) {
-            Intent pauseIntent = new Intent(this, getClass());
-            pauseIntent.setAction(paused ? ACTION_RESUME_BRIDGE : ACTION_PAUSE_BRIDGE);
-            PendingIntent pausePending = PendingIntent.getService(
-                    this, 300 + tabIndex(), pauseIntent, piFlags);
-            builder.addAction(new Notification.Action.Builder(
-                    Icon.createWithResource(this, paused
-                            ? android.R.drawable.ic_media_play
-                            : android.R.drawable.ic_media_pause),
-                    paused ? "再開" : "一時停止",
-                    pausePending).build());
-        }
-        builder.addAction(stopAction);
-        return builder.build();
+                .setContentIntent(openPending)
+                .addAction(stopAction)
+                .build();
     }
 
     private void acquireWakeLock() {
