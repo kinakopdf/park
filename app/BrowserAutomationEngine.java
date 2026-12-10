@@ -148,6 +148,10 @@ public final class BrowserAutomationEngine {
     private static JSONObject dispatch(TabWebViewHolder holder, WebView wv, BridgeConfig cfg, JSONObject cmd)
             throws Exception {
         String action = cmd.optString("action", "").trim();
+        String violation = domainViolation(cfg, wv, cmd, action);
+        if (violation != null) {
+            return err(violation);
+        }
         switch (action) {
             case "open":
                 return handleOpen(holder, wv, cmd);
@@ -181,6 +185,52 @@ public final class BrowserAutomationEngine {
                 return handleRecipe(holder, wv, cfg, cmd);
             default:
                 return err("未対応の action です: " + action);
+        }
+    }
+
+    /**
+     * Optional domain allowlist (BridgeConfig.allowedDomains). When set,
+     * bridge operations may only open / act on those domains (subdomains
+     * included); anything else is refused before execution. Recipe steps
+     * pass through dispatch too, so they are covered. ping never reaches
+     * here. Returns an error message, or null when allowed.
+     */
+    private static String domainViolation(BridgeConfig cfg, WebView wv,
+                                          JSONObject cmd, String action) throws Exception {
+        String allowed = cfg.allowedDomains;
+        if (allowed == null || allowed.trim().isEmpty()) {
+            return null;
+        }
+        boolean isOpen = "open".equals(action);
+        String targetUrl = isOpen
+                ? cmd.optString("url", "")
+                : getUrlAndTitle(wv).optString("url", "");
+        String host = hostOf(targetUrl);
+        if (host.isEmpty()) {
+            // No recognizable host: an open to such a URL is refused; other
+            // actions on a blank page have nothing to operate on anyway.
+            return isOpen
+                    ? "許可ドメイン外のため実行できません: " + targetUrl
+                    : null;
+        }
+        for (String entry : allowed.split(",")) {
+            String d = entry.trim().toLowerCase(java.util.Locale.ROOT);
+            if (d.startsWith("*.")) d = d.substring(2);
+            if (!d.isEmpty() && (host.equals(d) || host.endsWith("." + d))) {
+                return null;
+            }
+        }
+        return "許可ドメイン外のため実行できません: " + host
+                + "（許可: " + allowed.trim() + "）";
+    }
+
+    private static String hostOf(String url) {
+        if (url == null || url.isEmpty()) return "";
+        try {
+            String host = android.net.Uri.parse(url).getHost();
+            return host != null ? host.toLowerCase(java.util.Locale.ROOT) : "";
+        } catch (Exception e) {
+            return "";
         }
     }
 

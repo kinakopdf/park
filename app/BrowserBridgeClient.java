@@ -115,11 +115,12 @@ public final class BrowserBridgeClient {
         }
     }
 
-    private void recordOperation(String action, boolean ok) {
+    private void recordOperation(String action, boolean ok, String detail) {
         java.text.SimpleDateFormat fmt =
                 new java.text.SimpleDateFormat("HH:mm", java.util.Locale.JAPAN);
         lastOperationSummary = fmt.format(new java.util.Date())
                 + " " + action + (ok ? " ✓" : " ✗");
+        AuditLog.append(appContext, tabIndex, action, ok, detail);
         Runnable r = operationListener;
         if (r != null) {
             try {
@@ -127,6 +128,14 @@ public final class BrowserBridgeClient {
             } catch (Exception ignored) {
             }
         }
+    }
+
+    /** Audit detail: the target/page URL when known, else the error text. */
+    private static String operationDetail(JSONObject cmd, JSONObject result) {
+        String url = cmd.optString("url", "");
+        if (url.isEmpty()) url = result.optString("url", "");
+        if (!url.isEmpty()) return url;
+        return result.optString("error", "");
     }
 
     public synchronized void startOrReload() {
@@ -375,7 +384,8 @@ public final class BrowserBridgeClient {
             } else {
                 statusMessage = ch.label + " 結果送信失敗: " + postErr;
             }
-            recordOperation(action, postErr == null && result.optBoolean("ok", false));
+            recordOperation(action, postErr == null && result.optBoolean("ok", false),
+                    operationDetail(cmd, result));
         } catch (Exception e) {
             statusMessage = "コマンド処理エラー: " + e.getClass().getSimpleName();
         }
@@ -653,7 +663,8 @@ public final class BrowserBridgeClient {
             statusMessage = sent
                     ? ("待機中（最終実行: " + action + "）")
                     : ("結果送信失敗（ntfy）: " + action);
-            recordOperation(action, sent && result.optBoolean("ok", false));
+            recordOperation(action, sent && result.optBoolean("ok", false),
+                    operationDetail(cmd, result));
         } catch (Exception e) {
             statusMessage = "コマンド処理エラー: " + e.getClass().getSimpleName();
         }
@@ -761,7 +772,8 @@ public final class BrowserBridgeClient {
                     statusMessage = postErr == null
                             ? ("待機中（最終実行: " + action + "）")
                             : ("結果送信失敗: " + postErr);
-                    recordOperation(action, postErr == null && result.optBoolean("ok", false));
+                    recordOperation(action, postErr == null && result.optBoolean("ok", false),
+                            operationDetail(cmd, result));
                     continue;
                 }
                 statusMessage = (code == 401 || code == 403)

@@ -44,6 +44,7 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.window.OnBackInvokedCallback;
@@ -862,6 +863,7 @@ public abstract class BaseTabActivity extends Activity {
         final int ID_RENAME = 5;
         final int ID_BRIDGE = 6;
         final int ID_UA_COMPAT = 7;
+        final int ID_AUDIT = 8;
 
         popup.getMenu().add(0, ID_RELOAD, 0, "再読込");
         popup.getMenu().add(0, ID_KEEP_ALIVE, 1,
@@ -875,7 +877,8 @@ public abstract class BaseTabActivity extends Activity {
                         : "ブラウザ互換モード: OFF（タップでON）");
         popup.getMenu().add(0, ID_BATTERY, 4, "バッテリー最適化を除外（Doze対策）");
         popup.getMenu().add(0, ID_CHROME, 5, "現在のページを外部ブラウザで開く");
-        popup.getMenu().add(0, ID_RENAME, 6, "このタブの名前を変更");
+        popup.getMenu().add(0, ID_AUDIT, 6, "操作履歴（監査ログ）");
+        popup.getMenu().add(0, ID_RENAME, 7, "このタブの名前を変更");
 
         popup.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
             @Override
@@ -918,6 +921,9 @@ public abstract class BaseTabActivity extends Activity {
                                 Toast.LENGTH_SHORT).show();
                         return true;
                     }
+                    case ID_AUDIT:
+                        showAuditLogDialog();
+                        return true;
                     case ID_RENAME:
                         showRenameDialog(tabIndex());
                         return true;
@@ -972,6 +978,30 @@ public abstract class BaseTabActivity extends Activity {
         Toast.makeText(this, "画面オフ常駐を OFF にしました", Toast.LENGTH_SHORT).show();
     }
 
+    private void showAuditLogDialog() {
+        java.util.List<String> entries = AuditLog.readRecent(this, tabIndex(), 100);
+        TextView text = new TextView(this);
+        text.setPadding(36, 20, 36, 20);
+        text.setTextSize(12f);
+        if (entries.isEmpty()) {
+            text.setText("まだ操作履歴がありません。\n"
+                    + "ブリッジ経由の操作が実行されると、ここに記録されます。");
+        } else {
+            StringBuilder sb = new StringBuilder();
+            for (String entry : entries) {
+                sb.append(entry).append('\n');
+            }
+            text.setText(sb.toString().trim());
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(text);
+        new AlertDialog.Builder(this)
+                .setTitle("操作履歴（タブ" + tabIndex() + "・新しい順）")
+                .setView(scroll)
+                .setPositiveButton("閉じる", null)
+                .show();
+    }
+
     private void showBridgeConfigDialog() {
         BridgeConfig current = BridgeConfig.load(this, tabIndex());
 
@@ -1021,6 +1051,12 @@ public abstract class BaseTabActivity extends Activity {
         cbEval.setChecked(current.allowEval);
         box.addView(cbEval);
 
+        final EditText inputAllowedDomains = new EditText(this);
+        inputAllowedDomains.setSingleLine(true);
+        inputAllowedDomains.setHint("操作を許可するドメイン（任意・カンマ区切り、空欄=制限なし）");
+        inputAllowedDomains.setText(current.allowedDomains);
+        box.addView(inputAllowedDomains);
+
         new AlertDialog.Builder(this)
                 .setTitle("自動操作ブリッジ設定（タブ" + tabIndex() + "）")
                 .setView(box)
@@ -1032,6 +1068,8 @@ public abstract class BaseTabActivity extends Activity {
                         String workersUrl = inputWorkersUrl.getText().toString().trim();
                         String tok = inputToken.getText().toString().trim();
                         boolean allowEval = cbEval.isChecked();
+                        String allowedDomains =
+                                inputAllowedDomains.getText().toString().trim();
                         if (enabled && tok.isEmpty()) {
                             Toast.makeText(BaseTabActivity.this,
                                     "有効化するには合言葉（トークン）を入力してください",
@@ -1055,11 +1093,11 @@ public abstract class BaseTabActivity extends Activity {
                         if (gasUrl.isEmpty() && workersUrl.isEmpty() && !current.hasRelayChannels()) {
                             // No relay channels before or now: keep the legacy single-URL config (ntfy / custom relay).
                             next = new BridgeConfig(enabled, current.relayUrl, tok, allowEval,
-                                    "", "", current.uaCompat);
+                                    "", "", current.uaCompat, allowedDomains);
                         } else {
                             BridgeConfig tmp = new BridgeConfig(enabled, "", tok, allowEval, gasUrl, workersUrl);
                             next = new BridgeConfig(enabled, tmp.mainChannelUrl(), tok, allowEval,
-                                    gasUrl, workersUrl, current.uaCompat);
+                                    gasUrl, workersUrl, current.uaCompat, allowedDomains);
                         }
                         BridgeConfig.save(BaseTabActivity.this, tabIndex(), next);
                         if (enabled) {

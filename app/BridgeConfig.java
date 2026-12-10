@@ -34,22 +34,36 @@ public final class BridgeConfig {
      * sign-in) treat it like Chrome. Default ON.
      */
     public final boolean uaCompat;
+    /**
+     * Optional domain allowlist for bridge operations, comma-separated
+     * (e.g. "amazon.co.jp, x.com"). Empty = unrestricted. When set, the
+     * bridge may only open / operate on those domains (subdomains included).
+     * The user's own manual browsing is not affected.
+     */
+    public final String allowedDomains;
 
     public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval) {
-        this(enabled, relayUrl, token, allowEval, "", "", true);
+        this(enabled, relayUrl, token, allowEval, "", "", true, "");
     }
 
     public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval,
                         String gasUrl, String workersUrl) {
-        this(enabled, relayUrl, token, allowEval, gasUrl, workersUrl, true);
+        this(enabled, relayUrl, token, allowEval, gasUrl, workersUrl, true, "");
     }
 
     public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval,
                         String gasUrl, String workersUrl, boolean uaCompat) {
+        this(enabled, relayUrl, token, allowEval, gasUrl, workersUrl, uaCompat, "");
+    }
+
+    public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval,
+                        String gasUrl, String workersUrl, boolean uaCompat,
+                        String allowedDomains) {
         this.enabled = enabled;
         this.token = token != null ? token.trim() : "";
         this.allowEval = allowEval;
         this.uaCompat = uaCompat;
+        this.allowedDomains = allowedDomains != null ? allowedDomains.trim() : "";
         String g = normalizeUrl(gasUrl);
         String w = normalizeUrl(workersUrl);
         String r = normalizeUrl(relayUrl);
@@ -78,7 +92,7 @@ public final class BridgeConfig {
 
     public BridgeConfig withUaCompat(boolean value) {
         return new BridgeConfig(enabled, relayUrl, token, allowEval,
-                gasUrl, workersUrl, value);
+                gasUrl, workersUrl, value, allowedDomains);
     }
 
     public boolean isGasMode() {
@@ -167,7 +181,9 @@ public final class BridgeConfig {
         String gas = p.getProperty("gasUrl", "");
         String workers = p.getProperty("workersUrl", "");
         boolean uaCompat = !"false".equals(p.getProperty("uaCompat", "true"));
-        return new BridgeConfig(enabled, url, token, allowEval, gas, workers, uaCompat);
+        String allowedDomains = p.getProperty("allowedDomains", "");
+        return new BridgeConfig(enabled, url, token, allowEval, gas, workers,
+                uaCompat, allowedDomains);
     }
 
     public static void save(Context ctx, int tabIndex, BridgeConfig cfg) {
@@ -182,6 +198,7 @@ public final class BridgeConfig {
         p.setProperty("gasUrl", cfg.gasUrl);
         p.setProperty("workersUrl", cfg.workersUrl);
         p.setProperty("uaCompat", cfg.uaCompat ? "true" : "false");
+        p.setProperty("allowedDomains", cfg.allowedDomains);
         try {
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 p.store(out, "House bridge config tab" + tabIndex);
