@@ -63,6 +63,12 @@ public final class BrowserBridgeClient {
     /** Wall-clock time of the most recent poll-loop iteration (watchdog evidence). */
     private volatile long lastPollAtMs = 0L;
     private volatile String statusMessage = "停止中";
+    /** User-requested pause: poll threads stop, keep-alive continues.
+     *  Survives config reloads; only an explicit resume (or full stop) clears it. */
+    private volatile boolean paused;
+    /** e.g. "22:41 read ✓" — last completed command, for banner/notification. */
+    private volatile String lastOperationSummary;
+    private volatile Runnable operationListener;
     private Thread workerThread;
     private volatile HttpURLConnection activeConn;
 
@@ -85,8 +91,50 @@ public final class BrowserBridgeClient {
         return running;
     }
 
+    public boolean isPaused() {
+        return paused;
+    }
+
+    public String getLastOperationSummary() {
+        return lastOperationSummary;
+    }
+
+    /** Called (on a bridge thread) after each completed command. */
+    public void setOperationListener(Runnable listener) {
+        this.operationListener = listener;
+    }
+
+    public synchronized void setPaused(boolean pause) {
+        if (pause == paused) return;
+        paused = pause;
+        if (pause) {
+            stopThreads();
+            statusMessage = "一時停止中";
+        } else {
+            startOrReload();
+        }
+    }
+
+    private void recordOperation(String action, boolean ok) {
+        java.text.SimpleDateFormat fmt =
+                new java.text.SimpleDateFormat("HH:mm", java.util.Locale.JAPAN);
+        lastOperationSummary = fmt.format(new java.util.Date())
+                + " " + action + (ok ? " ✓" : " ✗");
+        Runnable r = operationListener;
+        if (r != null) {
+            try {
+                r.run();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     public synchronized void startOrReload() {
-        stop();
+        if (paused) {
+            statusMessage = "一時停止中";
+            return;
+        }
+        stopThreads();
         final BridgeConfig cfg = BridgeConfig.load(appContext, tabIndex);
         if (!cfg.isReady()) {
             statusMessage = cfg.enabled ? "設定不足（合言葉と中継 URL を確認してください）" : "OFF";
@@ -120,6 +168,12 @@ public final class BrowserBridgeClient {
     }
 
     public synchronized void stop() {
+        paused = false;
+        stopThreads();
+        statusMessage = "停止中";
+    }
+
+    private synchronized void stopThreads() {
         running = false;
         HttpURLConnection c = activeConn;
         if (c != null) {
@@ -133,7 +187,6 @@ public final class BrowserBridgeClient {
             workerThread.interrupt();
             workerThread = null;
         }
-        statusMessage = "停止中";
     }
 
     // ------------------------------------------------------------------
@@ -322,6 +375,7 @@ public final class BrowserBridgeClient {
             } else {
                 statusMessage = ch.label + " 結果送信失敗: " + postErr;
             }
+            recordOperation(action, postErr == null && result.optBoolean("ok", false));
         } catch (Exception e) {
             statusMessage = "コマンド処理エラー: " + e.getClass().getSimpleName();
         }
@@ -599,6 +653,7 @@ public final class BrowserBridgeClient {
             statusMessage = sent
                     ? ("待機中（最終実行: " + action + "）")
                     : ("結果送信失敗（ntfy）: " + action);
+            recordOperation(action, sent && result.optBoolean("ok", false));
         } catch (Exception e) {
             statusMessage = "コマンド処理エラー: " + e.getClass().getSimpleName();
         }
@@ -706,6 +761,7 @@ public final class BrowserBridgeClient {
                     statusMessage = postErr == null
                             ? ("待機中（最終実行: " + action + "）")
                             : ("結果送信失敗: " + postErr);
+                    recordOperation(action, postErr == null && result.optBoolean("ok", false));
                     continue;
                 }
                 statusMessage = (code == 401 || code == 403)

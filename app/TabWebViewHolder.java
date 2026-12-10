@@ -31,6 +31,11 @@ public final class TabWebViewHolder {
         void onWebViewRecreated(boolean browser);
     }
 
+    /** Notified (on the UI thread) when bridge pause state / last operation changes. */
+    public interface BridgeStateListener {
+        void onBridgeStateChanged();
+    }
+
     private static TabWebViewHolder instance;
     private static boolean suffixSet;
 
@@ -46,6 +51,7 @@ public final class TabWebViewHolder {
     private boolean browserVisible;
     private KeepAliveStateListener stateListener;
     private WebViewRecreatedListener recreatedListener;
+    private BridgeStateListener bridgeStateListener;
     // Last known URLs, used to restore a view after its renderer dies.
     private String lastMuseUrl;
     private String lastBrowserUrl;
@@ -176,6 +182,23 @@ public final class TabWebViewHolder {
         this.recreatedListener = listener;
     }
 
+    public void setBridgeStateListener(BridgeStateListener listener) {
+        this.bridgeStateListener = listener;
+    }
+
+    /** Safe to call from any thread; the listener runs on the UI thread. */
+    public void notifyBridgeStateChanged() {
+        final BridgeStateListener listener = bridgeStateListener;
+        if (listener != null) {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    listener.onBridgeStateChanged();
+                }
+            });
+        }
+    }
+
     /** Remembers the current page so a renderer crash can restore it. */
     public void noteUrl(boolean browser, String url) {
         if (url == null) return;
@@ -291,6 +314,7 @@ public final class TabWebViewHolder {
     public void detachFromActivity(Context appContext) {
         this.stateListener = null;
         this.recreatedListener = null;
+        this.bridgeStateListener = null;
         Context app = appContext.getApplicationContext();
         museContextWrapper.setBaseContext(app);
         browserContextWrapper.setBaseContext(app);

@@ -27,6 +27,8 @@ public abstract class BaseKeepAliveService extends Service {
     public static final String ACTION_START = "jp.kinako.house.action.START_KEEP_ALIVE";
     public static final String ACTION_STOP = "jp.kinako.house.action.STOP_KEEP_ALIVE";
     public static final String ACTION_RELOAD_BRIDGE = "jp.kinako.house.action.RELOAD_BRIDGE";
+    public static final String ACTION_PAUSE_BRIDGE = "jp.kinako.house.action.PAUSE_BRIDGE";
+    public static final String ACTION_RESUME_BRIDGE = "jp.kinako.house.action.RESUME_BRIDGE";
     public static final String EXTRA_TAB_NAME = "tab_name";
 
     private static final String CHANNEL_ID = "house_keep_alive";
@@ -49,6 +51,17 @@ public abstract class BaseKeepAliveService extends Service {
     public static String getCurrentBridgeStatus() {
         BrowserBridgeClient c = activeBridgeClient;
         return c != null ? c.getStatusMessage() : "未起動（常駐OFF）";
+    }
+
+    public static boolean isBridgePaused() {
+        BrowserBridgeClient c = activeBridgeClient;
+        return c != null && c.isPaused();
+    }
+
+    /** e.g. "22:41 read ✓", or null if no command has completed yet. */
+    public static String getLastOperationSummary() {
+        BrowserBridgeClient c = activeBridgeClient;
+        return c != null ? c.getLastOperationSummary() : null;
     }
 
     private final Runnable heartbeatTask = new Runnable() {
@@ -92,6 +105,23 @@ public abstract class BaseKeepAliveService extends Service {
         heartbeatHandler = new Handler(Looper.getMainLooper());
         bridgeClient = new BrowserBridgeClient(getApplicationContext(), tabIndex());
         activeBridgeClient = bridgeClient;
+        bridgeClient.setOperationListener(new Runnable() {
+            @Override
+            public void run() {
+                // Fires on a bridge thread after each completed command:
+                // refresh the notification's "直近" line and the app banner.
+                heartbeatHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        refreshForegroundNotification();
+                        TabWebViewHolder holder = TabWebViewHolder.peek();
+                        if (holder != null) {
+                            holder.notifyBridgeStateChanged();
+                        }
+                    }
+                });
+            }
+        });
         createNotificationChannel();
     }
 
@@ -107,6 +137,17 @@ public abstract class BaseKeepAliveService extends Service {
                 bridgeClient.startOrReload();
             }
             refreshForegroundNotification();
+            return START_STICKY;
+        }
+        if (ACTION_PAUSE_BRIDGE.equals(action) || ACTION_RESUME_BRIDGE.equals(action)) {
+            if (bridgeClient != null) {
+                bridgeClient.setPaused(ACTION_PAUSE_BRIDGE.equals(action));
+            }
+            refreshForegroundNotification();
+            TabWebViewHolder holder = TabWebViewHolder.peek();
+            if (holder != null) {
+                holder.notifyBridgeStateChanged();
+            }
             return START_STICKY;
         }
 
@@ -237,18 +278,37 @@ public abstract class BaseKeepAliveService extends Service {
                 stopPending).build();
 
         BridgeConfig cfg = BridgeConfig.load(getApplicationContext(), tabIndex());
-        String contentText = cfg.isReady()
-                ? "画面オフ常駐＋Muse自動操作ブリッジ待機中"
-                : "画面オフでもアプリ内ブラウザ・Muse の動作を維持しています";
+        boolean paused = bridgeClient != null && bridgeClient.isPaused();
+        String lastOp = bridgeClient != null ? bridgeClient.getLastOperationSummary() : null;
+        String contentText;
+        if (!cfg.isReady()) {
+            contentText = "画面オフでもアプリ内ブラウザ・Muse の動作を維持しています";
+        } else if (paused) {
+            contentText = "ブリッジ一時停止中（常駐は継続しています）";
+        } else {
+            contentText = "ブリッジ待機中" + (lastOp != null ? "｜直近 " + lastOp : "");
+        }
 
-        return new Notification.Builder(this, CHANNEL_ID)
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("パーク (" + tabName + ") 常駐中")
                 .setContentText(contentText)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setOngoing(true)
-                .setContentIntent(openPending)
-                .addAction(stopAction)
-                .build();
+                .setContentIntent(openPending);
+        if (cfg.isReady()) {
+            Intent pauseIntent = new Intent(this, getClass());
+            pauseIntent.setAction(paused ? ACTION_RESUME_BRIDGE : ACTION_PAUSE_BRIDGE);
+            PendingIntent pausePending = PendingIntent.getService(
+                    this, 300 + tabIndex(), pauseIntent, piFlags);
+            builder.addAction(new Notification.Action.Builder(
+                    Icon.createWithResource(this, paused
+                            ? android.R.drawable.ic_media_play
+                            : android.R.drawable.ic_media_pause),
+                    paused ? "再開" : "一時停止",
+                    pausePending).build());
+        }
+        builder.addAction(stopAction);
+        return builder.build();
     }
 
     private void acquireWakeLock() {

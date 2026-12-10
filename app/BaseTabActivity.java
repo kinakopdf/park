@@ -161,6 +161,21 @@ public abstract class BaseTabActivity extends Activity {
         keepAliveBanner.setGravity(Gravity.CENTER);
         keepAliveBanner.setPadding(12, 4, 12, 4);
         keepAliveBanner.setVisibility(View.GONE);
+        keepAliveBanner.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                // One-tap pause/resume of the bridge (keep-alive continues).
+                if (!BridgeConfig.load(BaseTabActivity.this, tabIndex()).isReady()) {
+                    return;
+                }
+                Intent intent = new Intent(BaseTabActivity.this,
+                        serviceClassForTab(tabIndex()));
+                intent.setAction(BaseKeepAliveService.isBridgePaused()
+                        ? BaseKeepAliveService.ACTION_RESUME_BRIDGE
+                        : BaseKeepAliveService.ACTION_PAUSE_BRIDGE);
+                startService(intent);
+            }
+        });
         root.addView(keepAliveBanner, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -191,6 +206,16 @@ public abstract class BaseTabActivity extends Activity {
         holder.setKeepAliveStateListener(new TabWebViewHolder.KeepAliveStateListener() {
             @Override
             public void onKeepAliveStateChanged(boolean enabled) {
+                if (!isFinishing() && !isDestroyed()) {
+                    syncUiState();
+                }
+            }
+        });
+
+        // Keep the banner's pause state / last-operation line current.
+        holder.setBridgeStateListener(new TabWebViewHolder.BridgeStateListener() {
+            @Override
+            public void onBridgeStateChanged() {
                 if (!isFinishing() && !isDestroyed()) {
                     syncUiState();
                 }
@@ -1096,8 +1121,23 @@ public abstract class BaseTabActivity extends Activity {
                     browserMode ? Color.parseColor("#E7CD9F") : Color.TRANSPARENT);
         }
         if (keepAliveBanner != null) {
-            keepAliveBanner.setVisibility(
-                    holder.isKeepAliveEnabled() ? View.VISIBLE : View.GONE);
+            boolean keepAlive = holder.isKeepAliveEnabled();
+            keepAliveBanner.setVisibility(keepAlive ? View.VISIBLE : View.GONE);
+            if (keepAlive) {
+                if (!BridgeConfig.load(this, tabIndex()).isReady()) {
+                    keepAliveBanner.setText("● バックグラウンド常駐 ON（画面オフでも動作維持）");
+                    keepAliveBanner.setBackgroundColor(Color.parseColor("#2E7D32"));
+                } else if (BaseKeepAliveService.isBridgePaused()) {
+                    keepAliveBanner.setText("⏸ ブリッジ一時停止中（タップで再開）");
+                    keepAliveBanner.setBackgroundColor(Color.parseColor("#E65100"));
+                } else {
+                    String lastOp = BaseKeepAliveService.getLastOperationSummary();
+                    keepAliveBanner.setText(lastOp != null
+                            ? "● 常駐ON｜直近 " + lastOp + "（タップで一時停止）"
+                            : "● 常駐ON｜ブリッジ待機中（タップで一時停止）");
+                    keepAliveBanner.setBackgroundColor(Color.parseColor("#2E7D32"));
+                }
+            }
         }
         if (browserMode && urlInput != null && !urlInput.hasFocus() && browserWebView.getUrl() != null) {
             urlInput.setText(browserWebView.getUrl());
