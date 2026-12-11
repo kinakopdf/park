@@ -100,15 +100,43 @@ public final class BrowserAutomationEngine {
             + "  return {strong:strong, weak:weak};"
             + "}";
 
-    /** JS body that clicks the element in variable `el` (danger guard included). Expects `confirm` and `healed` vars. */
+    /**
+     * JS body that clicks the element in variable `el` (danger guard included).
+     * Expects `confirm` and `healed` vars. Before clicking, refuses disabled
+     * elements and elements covered by another element at their center point
+     * (cookie banners, popups, ...), so a covered target never reports a
+     * misleading ok:true for a click that landed on the overlay.
+     */
     private static final String JS_CLICK_BODY =
             "var lbl=__lbl(el);"
+            + "if(el.disabled===true || el.getAttribute('aria-disabled')==='true'"
+            + "    || (el.closest && el.closest('fieldset[disabled]'))){"
+            + "  return JSON.stringify({ok:false, disabled:true, elementText:lbl,"
+            + "    error:'要素が無効化（disabled）されているためクリックできません'});"
+            + "}"
             + "var danger=/(購入|注文確定|決済|支払|送信|削除|退会|解約|purchase|checkout|place order|buy now|delete account)/i;"
             + "if(!confirm && danger.test(lbl)){"
             + "  return JSON.stringify({ok:false, needsConfirmation:true, elementText:lbl, "
             + "    error:'危険操作ガードにより停止しました。実行するには --confirm (confirm=true) を指定してください'});"
             + "}"
-            + "if(el.scrollIntoView) el.scrollIntoView({block:'center'});"
+            + "if(el.scrollIntoView) el.scrollIntoView({block:'center', inline:'center'});"
+            + "try{"
+            + "  var r=el.getBoundingClientRect();"
+            + "  var cx=r.left+r.width/2, cy=r.top+r.height/2;"
+            + "  if(r.width>0 && r.height>0 && cx>=0 && cy>=0"
+            + "      && cx<window.innerWidth && cy<window.innerHeight){"
+            + "    var hit=document.elementFromPoint(cx,cy);"
+            + "    if(hit && hit!==el && !el.contains(hit) && !hit.contains(el)){"
+            + "      var cover=hit.tagName.toLowerCase()"
+            + "        +(hit.id?'#'+hit.id:'')"
+            + "        +': '+String(hit.innerText||hit.textContent||'')"
+            + "            .replace(/\\s+/g,' ').trim().substring(0,40);"
+            + "      return JSON.stringify({ok:false, occluded:true, coveredBy:cover,"
+            + "        elementText:lbl,"
+            + "        error:'要素が別の要素に覆われているためクリックできません（覆っている要素: '+cover+'）'});"
+            + "    }"
+            + "  }"
+            + "}catch(e){}"
             + "el.click();"
             + "return JSON.stringify({ok:true, clickedText:lbl, healed:!!healed, url:location.href});";
 
