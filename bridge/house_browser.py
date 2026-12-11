@@ -196,6 +196,128 @@ def phone_is_active(tab: int) -> bool:
     return now < until <= now + 330.0
 
 
+# ---------------------------------------------------------------------------
+# read --diff / untrusted-content markers.
+# The previous read of each tab is kept locally (0600) so `read --diff` can
+# return only what changed. Page text/outline is wrapped in boundary markers
+# (unless --raw) so instructions embedded in a page are not mistaken for
+# user commands (prompt-injection hygiene).
+# ---------------------------------------------------------------------------
+UNTRUSTED_BEGIN = "<<<PARK_UNTRUSTED_PAGE_CONTENT>>>"
+UNTRUSTED_END = "<<<END_PARK_UNTRUSTED_PAGE_CONTENT>>>"
+
+
+def last_read_path(tab: int) -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        f".house_last_read_tab{tab}.json")
+
+
+def load_last_read(tab: int):
+    path = last_read_path(tab)
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return None
+
+
+def save_last_read(tab: int, mode: str, res: dict) -> None:
+    snap = {"mode": mode, "url": res.get("url", ""), "title": res.get("title", ""),
+            "text": res.get("text", ""), "outline": res.get("outline", ""),
+            "elements": res.get("elements", []), "cards": res.get("cards", [])}
+    old_umask = os.umask(0o077)
+    try:
+        with open(last_read_path(tab), "w", encoding="utf-8") as f:
+            json.dump(snap, f, ensure_ascii=False)
+        os.chmod(last_read_path(tab), 0o600)
+    except Exception:
+        pass
+    finally:
+        os.umask(old_umask)
+
+
+def _lines(text: str):
+    return [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+
+
+def _line_diff(prev_text: str, cur_text: str):
+    prev, cur = _lines(prev_text), _lines(cur_text)
+    prev_set, cur_set = set(prev), set(cur)
+    added = [ln for ln in cur if ln not in prev_set]
+    removed = [ln for ln in prev if ln not in cur_set]
+    return added, removed
+
+
+def _item_key(item) -> str:
+    if isinstance(item, dict):
+        return json.dumps({k: v for k, v in item.items() if k != "index"},
+                          ensure_ascii=False, sort_keys=True)
+    return json.dumps(item, ensure_ascii=False, sort_keys=True)
+
+
+def _item_diff(prev_items, cur_items):
+    prev_keys = {_item_key(i) for i in (prev_items or [])}
+    cur_keys = {_item_key(i) for i in (cur_items or [])}
+    added = [i for i in (cur_items or []) if _item_key(i) not in prev_keys]
+    removed_count = len(prev_keys - cur_keys)
+    return added, removed_count
+
+
+def diff_read(prev: dict, res: dict) -> dict:
+    out = {"ok": True, "diff": True, "url": res.get("url", ""),
+           "title": res.get("title", "")}
+    if prev.get("title", "") != res.get("title", ""):
+        out["prevTitle"] = prev.get("title", "")
+    added, removed = _line_diff(prev.get("text", ""), res.get("text", ""))
+    out["addedLines"] = added[:200]
+    if len(added) > 200:
+        out["addedLinesTruncated"] = len(added) - 200
+    out["removedLines"] = removed[:50]
+    out["removedLineCount"] = len(removed)
+    if res.get("outline") or prev.get("outline"):
+        o_added, o_removed = _line_diff(prev.get("outline", ""), res.get("outline", ""))
+        out["addedOutlineLines"] = o_added[:200]
+        out["removedOutlineLineCount"] = len(o_removed)
+    added_els, removed_els = _item_diff(prev.get("elements"), res.get("elements"))
+    out["addedElements"] = added_els
+    out["removedElementCount"] = removed_els
+    if res.get("cards") or prev.get("cards"):
+        added_cards, removed_cards = _item_diff(prev.get("cards"), res.get("cards"))
+        out["addedCards"] = added_cards
+        out["removedCardCount"] = removed_cards
+    if res.get("appVersion"):
+        out["appVersion"] = res["appVersion"]
+    return out
+
+
+def mark_untrusted(res: dict) -> dict:
+    for key in ("text", "outline"):
+        if isinstance(res.get(key), str) and res[key]:
+            res[key] = f"{UNTRUSTED_BEGIN}\n{res[key]}\n{UNTRUSTED_END}"
+    res["untrustedWebContent"] = True
+    return res
+
+
+def process_read_result(args, res: dict) -> dict:
+    """Snapshot for --diff, apply --diff, and mark untrusted page content."""
+    prev = load_last_read(args.tab)
+    save_last_read(args.tab, args.mode, res)
+    if args.diff:
+        if (prev and prev.get("url") == res.get("url", "")
+                and prev.get("mode") == args.mode):
+            out = diff_read(prev, res)
+            if not args.raw:
+                out["untrustedWebContent"] = True
+            return out
+        res = dict(res)
+        res["diffFallback"] = True
+    if not args.raw:
+        res = mark_untrusted(dict(res))
+    return res
+
+
 def is_gas_url(url: str) -> bool:
     u = (url or "").strip()
     return u.startswith("https://script.google.com/") or u.startswith("https://script.googleusercontent.com/")
@@ -472,6 +594,10 @@ def main():
     p_read.add_argument("--max-chars", type=int, default=8000)
     p_read.add_argument("--mode", choices=["flat", "tree", "data"], default="flat",
                         help="tree: grouped outline + element context; data: card-style data (img alt/prices, JSON-LD) for tile pages")
+    p_read.add_argument("--diff", action="store_true",
+                        help="Return only what changed since the previous read of the same tab/URL/mode")
+    p_read.add_argument("--raw", action="store_true",
+                        help="Do not wrap page text in untrusted-content boundary markers")
 
     p_click = sub.add_parser("click", help="Click interactive element by index from `read`")
     p_click.add_argument("index", type=int)
@@ -694,6 +820,9 @@ def main():
             res["bytes"] = len(data)
         except Exception as exc:
             res = {"ok": False, "error": f"画像の保存に失敗しました: {exc}"}
+
+    if args.cmd == "read" and res.get("ok"):
+        res = process_read_result(args, res)
 
     print(json.dumps(res, ensure_ascii=False, indent=2))
     if not res.get("ok", False):
