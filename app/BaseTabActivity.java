@@ -147,6 +147,7 @@ public abstract class BaseTabActivity extends Activity {
     // Chrome colors, chosen per system dark/light mode in onCreate.
     // (Dialogs/menus follow the theme; WebView content follows each site.)
     private int colorRootBg;
+    private LinearLayout bottomBar;
     private int colorToolbarBg;
     private int colorBarText;
     private int colorInputBg;
@@ -469,6 +470,7 @@ public abstract class BaseTabActivity extends Activity {
 
     private void buildBottomBar(LinearLayout root) {
         LinearLayout bar = new LinearLayout(this);
+        bottomBar = bar;
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setBackgroundColor(colorRootBg);
         bar.setGravity(Gravity.CENTER_VERTICAL);
@@ -1375,10 +1377,52 @@ public abstract class BaseTabActivity extends Activity {
             chatBgOverlay.setVisibility(View.GONE);
         }
         museWebView.setBackgroundColor(active ? Color.TRANSPARENT : colorRootBg);
+        if (bottomBar != null) {
+            bottomBar.setBackgroundColor(active
+                    ? pastelOf(chatBgBaseColor()) : colorRootBg);
+        }
         if (forceCss || !key.equals(chatBgCssKey)) {
             chatBgCssKey = key;
             injectChatBgCss(active);
         }
+    }
+
+    /** Base color of the current chat background (theme color or the
+     *  wallpaper's average color), used to tint the bottom tab bar. */
+    private int chatBgBaseColor() {
+        if (chatBgCfg != null
+                && ChatBgConfig.MODE_IMAGE.equals(chatBgCfg.mode)
+                && chatBgBitmap != null) {
+            try {
+                Bitmap small = Bitmap.createScaledBitmap(chatBgBitmap, 16, 16, true);
+                long r = 0, g = 0, b = 0;
+                for (int y = 0; y < 16; y++) {
+                    for (int x = 0; x < 16; x++) {
+                        int px = small.getPixel(x, y);
+                        r += Color.red(px);
+                        g += Color.green(px);
+                        b += Color.blue(px);
+                    }
+                }
+                if (small != chatBgBitmap) small.recycle();
+                return Color.rgb((int) (r / 256), (int) (g / 256), (int) (b / 256));
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            return Color.parseColor(chatBgCfg != null ? chatBgCfg.color : "#F5ECD7");
+        } catch (Exception e) {
+            return Color.parseColor("#F5ECD7");
+        }
+    }
+
+    /** Mixes a color toward white to make a soft pastel tint. */
+    private static int pastelOf(int color) {
+        float white = 0.68f;
+        int r = (int) (Color.red(color) * (1 - white) + 255 * white);
+        int g = (int) (Color.green(color) * (1 - white) + 255 * white);
+        int b = (int) (Color.blue(color) * (1 - white) + 255 * white);
+        return Color.rgb(r, g, b);
     }
 
     private void injectChatBgCss(boolean active) {
