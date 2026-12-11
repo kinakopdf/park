@@ -380,6 +380,8 @@ def send_via_gas(gas_url: str, secret: str, tab: int, cmd: dict, timeout: float,
     cmd = dict(cmd)
     cmd["id"] = cmd_id
     cmd["ts"] = int(time.time())
+    cmd["tab"] = tab
+    cmd["dir"] = "cmd"
     enc_cmd = encrypt_json(secret, cmd)
 
     enq = None
@@ -506,6 +508,8 @@ def send_via_ntfy(ntfy_base: str, secret: str, tab: int, cmd: dict, timeout: flo
     cmd = dict(cmd)
     cmd["id"] = cmd_id
     cmd["ts"] = int(time.time())
+    cmd["tab"] = tab
+    cmd["dir"] = "cmd"
 
     stream_opened = threading.Event()
     result_ready = threading.Event()
@@ -836,6 +840,9 @@ def main():
         res = send_via_gas(relay_url, secret, args.tab, cmd_obj, timeout=send_timeout)
     elif use_custom:
         payload = dict(cmd_obj)
+        payload["id"] = uuid.uuid4().hex[:12]
+        payload["ts"] = int(time.time())
+        payload["dir"] = "cmd"
         payload["tab"] = args.tab
         payload["timeout"] = send_timeout
         res = api_request_custom(relay_url, "/cmd", secret, payload=payload, timeout=send_timeout + 10.0)

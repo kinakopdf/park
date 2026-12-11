@@ -392,7 +392,10 @@ public final class BrowserBridgeClient {
             if (ts <= 0 || Math.abs(now - ts) > 300L) {
                 return;
             }
-            String cmdId = cmd.optString("id", fallbackId);
+            if (cmd.has("tab") && cmd.optInt("tab", -1) != tabIndex) return;
+            if (cmd.has("dir") && !"cmd".equals(cmd.optString("dir", ""))) return;
+            String cmdId = cmd.optString("id", "");
+            if (cmdId.isEmpty()) return;
             if (!cmdId.isEmpty()) {
                 boolean duplicate;
                 synchronized (processedGasCmdIds) {
@@ -721,8 +724,11 @@ public final class BrowserBridgeClient {
             long ts = cmd.optLong("ts", 0L);
             long now = System.currentTimeMillis() / 1000L;
             if (ts <= 0 || Math.abs(now - ts) > 180L) return;
+            if (cmd.has("tab") && cmd.optInt("tab", -1) != tabIndex) return;
+            if (cmd.has("dir") && !"cmd".equals(cmd.optString("dir", ""))) return;
 
             String cmdId = cmd.optString("id", "");
+            if (cmdId.isEmpty()) return;
             if (!cmdId.isEmpty()) {
                 boolean duplicate;
                 synchronized (processedGasCmdIds) {

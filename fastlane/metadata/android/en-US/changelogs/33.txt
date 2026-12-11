@@ -1,0 +1,1 @@
+Fixed custom relay regression, command destination checks, risky extension neutralization.

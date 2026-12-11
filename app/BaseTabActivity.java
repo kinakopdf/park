@@ -919,7 +919,14 @@ public abstract class BaseTabActivity extends Activity {
             }
             String out = sb.toString().trim();
             while (out.startsWith(".")) out = out.substring(1);
-            return out.isEmpty() ? "download" : out;
+            if (out.isEmpty()) return "download";
+            String lower = out.toLowerCase(java.util.Locale.US);
+            String[] risky = {".apk", ".html", ".htm", ".svg", ".js",
+                    ".exe", ".bat", ".sh", ".jar", ".msi", ".dmg"};
+            for (String ext : risky) {
+                if (lower.endsWith(ext)) return out + ".bin";
+            }
+            return out;
         }
 
         private String safeMime(String mime) {
@@ -929,6 +936,7 @@ public abstract class BaseTabActivity extends Activity {
                     "text/csv", "text/markdown", "application/pdf",
                     "application/json", "application/zip",
                     "application/octet-stream"};
+            if (m.equals("image/svg+xml")) return "application/octet-stream";
             for (String prefix : ok) {
                 if (m.startsWith(prefix)) return m;
             }
