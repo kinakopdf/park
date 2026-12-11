@@ -149,6 +149,8 @@ public abstract class BaseTabActivity extends Activity {
     // (Dialogs/menus follow the theme; WebView content follows each site.)
     private int colorRootBg;
     private LinearLayout bottomBar;
+    private boolean chatBgTintActive;
+    private int chatBgTintColor;
     private int colorToolbarBg;
     private int colorBarText;
     private int colorInputBg;
@@ -1491,10 +1493,15 @@ public abstract class BaseTabActivity extends Activity {
             chatBgOverlay.setVisibility(View.GONE);
         }
         museWebView.setBackgroundColor(active ? Color.TRANSPARENT : colorRootBg);
+        chatBgTintActive = active;
+        // Theme colors are already pastel; wallpaper averages need softening.
+        chatBgTintColor = chatBgCfg != null
+                && ChatBgConfig.MODE_IMAGE.equals(chatBgCfg.mode)
+                ? pastelOf(chatBgBaseColor()) : chatBgBaseColor();
         if (bottomBar != null) {
-            bottomBar.setBackgroundColor(active
-                    ? pastelOf(chatBgBaseColor()) : colorRootBg);
+            bottomBar.setBackgroundColor(active ? chatBgTintColor : colorRootBg);
         }
+        refreshTabLabels();
         if (forceCss || !key.equals(chatBgCssKey)) {
             chatBgCssKey = key;
             injectChatBgCss(active);
@@ -1528,6 +1535,14 @@ public abstract class BaseTabActivity extends Activity {
         } catch (Exception e) {
             return Color.parseColor("#F5ECD7");
         }
+    }
+
+    /** Slightly deeper version of a pastel tint, for the selected tab. */
+    private static int pastelStrong(int pastel) {
+        float k = 0.82f;
+        return Color.rgb((int) (Color.red(pastel) * k),
+                (int) (Color.green(pastel) * k),
+                (int) (Color.blue(pastel) * k));
     }
 
     /** Mixes a color toward white to make a soft pastel tint. */
@@ -1564,7 +1579,8 @@ public abstract class BaseTabActivity extends Activity {
                     + "    if(r.width<vw*0.7 || r.height<vh*0.5) continue;"
                     + "    var role=n.getAttribute('role');"
                     + "    if(role==='dialog'||role==='navigation'||role==='menu') continue;"
-                    + "    if(n.querySelectorAll('a').length>15) continue;"
+                    + "    if(n.querySelectorAll('a').length>15"
+                    + "        && !n.querySelector('textarea,[contenteditable]')) continue;"
                     + "    var cs=getComputedStyle(n);"
                     + "    var bg=cs.backgroundColor;"
                     + "    if(bg && bg!=='transparent' && bg!=='rgba(0, 0, 0, 0)'){"
@@ -1701,32 +1717,55 @@ public abstract class BaseTabActivity extends Activity {
         colorLabel.setText("テーマカラー（タップで選択）");
         colorLabel.setPadding(0, 24, 0, 4);
         form.addView(colorLabel);
-        final EditText hexInput = new EditText(this);
-        hexInput.setHint("#RRGGBB");
-        hexInput.setText(cur.color);
-        hexInput.setSingleLine(true);
-        String[][] presets = {
-                {"桜", "#FFF5F7"}, {"きなこ", "#F5ECD7"}, {"そら", "#EAF4F4"},
-                {"よる", "#1E222B"}, {"漆黒", "#000000"}};
-        LinearLayout presetRow = new LinearLayout(this);
-        presetRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (final String[] preset : presets) {
-            Button b = new Button(this);
-            b.setText(preset[0]);
-            b.setLayoutParams(new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            b.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    pendingColor[0] = preset[1];
-                    hexInput.setText(preset[1]);
-                    rbColor.setChecked(true);
+        final TextView selectedColorLabel = new TextView(this);
+        selectedColorLabel.setText("選択中：" + cur.color);
+        selectedColorLabel.setPadding(0, 4, 0, 4);
+        String[][] pastels = {
+                {"桜", "#FFD9E2"}, {"桃", "#FFE3D3"}, {"きなこ", "#F5ECD7"},
+                {"檸檬", "#FFF3C4"}, {"若葉", "#DFF2D8"}, {"薄荷", "#D8F3E8"},
+                {"そら", "#D6EEF8"}, {"藤", "#E3DCF7"}, {"薄紫", "#F0DFF5"},
+                {"灰桜", "#F3E2E4"}, {"空色", "#CFE8F7"}, {"生成り", "#FAF3E3"}};
+        final java.util.List<Button> swatches = new java.util.ArrayList<>();
+        for (int row = 0; row < 3; row++) {
+            LinearLayout swatchRow = new LinearLayout(this);
+            swatchRow.setOrientation(LinearLayout.HORIZONTAL);
+            for (int col = 0; col < 4; col++) {
+                final String[] pastel = pastels[row * 4 + col];
+                final Button b = new Button(this);
+                b.setText(pastel[0]);
+                b.setTextSize(12);
+                b.setMinWidth(0);
+                b.setMinimumWidth(0);
+                b.setBackgroundColor(Color.parseColor(pastel[1]));
+                b.setTextColor(Color.parseColor("#4A3B28"));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                lp.setMargins(4, 4, 4, 4);
+                b.setLayoutParams(lp);
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        pendingColor[0] = pastel[1];
+                        selectedColorLabel.setText(
+                                "選択中：" + pastel[0] + " " + pastel[1]);
+                        rbColor.setChecked(true);
+                        for (Button other : swatches) {
+                            other.setTypeface(null, Typeface.NORMAL);
+                        }
+                        b.setTypeface(null, Typeface.BOLD);
+                    }
+                });
+                if (pastel[1].equalsIgnoreCase(cur.color)) {
+                    b.setTypeface(null, Typeface.BOLD);
+                    selectedColorLabel.setText(
+                            "選択中：" + pastel[0] + " " + pastel[1]);
                 }
-            });
-            presetRow.addView(b);
+                swatches.add(b);
+                swatchRow.addView(b);
+            }
+            form.addView(swatchRow);
         }
-        form.addView(presetRow);
-        form.addView(hexInput);
+        form.addView(selectedColorLabel);
 
         TextView imageLabel = new TextView(this);
         imageLabel.setText("壁紙画像");
@@ -1803,10 +1842,6 @@ public abstract class BaseTabActivity extends Activity {
                 .setPositiveButton("保存", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
-                        String hex = hexInput.getText().toString().trim();
-                        if (hex.matches("#[0-9a-fA-F]{6}")) {
-                            pendingColor[0] = hex;
-                        }
                         ChatBgConfig next = new ChatBgConfig(
                                 pendingMode[0], pendingColor[0], pendingTone[0],
                                 alphaBar.getProgress());
@@ -2067,7 +2102,8 @@ public abstract class BaseTabActivity extends Activity {
                 b.setText("● " + tabName(i));
                 b.setTypeface(null, Typeface.BOLD);
                 b.setTextColor(colorBarText);
-                b.setBackgroundColor(colorHighlight);
+                b.setBackgroundColor(chatBgTintActive
+                        ? pastelStrong(chatBgTintColor) : colorHighlight);
             } else {
                 b.setText(tabName(i));
                 b.setTypeface(null, Typeface.NORMAL);
