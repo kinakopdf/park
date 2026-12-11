@@ -9,6 +9,7 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Typeface;
@@ -42,6 +43,10 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.SeekBar;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.ProgressBar;
@@ -72,6 +77,7 @@ public abstract class BaseTabActivity extends Activity {
     protected abstract int tabIndex(); // 1..3
 
     private static final int FILE_CHOOSER_REQUEST = 1001;
+    private static final int CHAT_BG_IMAGE_REQUEST = 1002;
     private static final int NOTIF_PERM_REQUEST = 1002;
     private static final int MEDIA_PERM_REQUEST = 1003;
 
@@ -90,6 +96,15 @@ public abstract class BaseTabActivity extends Activity {
     private WebView museWebView;
     private WebView browserWebView;
     private FrameLayout webContainer;
+
+    // Chat background layers behind museWebView (theme color / wallpaper)
+    private ImageView chatBgImage;
+    private View chatBgOverlay;
+    private ChatBgConfig chatBgCfg;
+    private Bitmap chatBgBitmap;
+    private long chatBgBitmapMtime = -1;
+    private String chatBgCssKey = "";
+    private TextView chatBgImageStatus;
 
     // In-App Browser top toolbar
     private LinearLayout browserToolbar;
@@ -207,6 +222,15 @@ public abstract class BaseTabActivity extends Activity {
 
         // 3) Main container holding Muse WebView and In-App Browser WebView
         webContainer = new FrameLayout(this);
+        chatBgImage = new ImageView(this);
+        chatBgImage.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        chatBgImage.setVisibility(View.GONE);
+        webContainer.addView(chatBgImage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        chatBgOverlay = new View(this);
+        chatBgOverlay.setVisibility(View.GONE);
+        webContainer.addView(chatBgOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         detachFromParent(museWebView);
         detachFromParent(browserWebView);
         webContainer.addView(museWebView, new FrameLayout.LayoutParams(
@@ -224,6 +248,7 @@ public abstract class BaseTabActivity extends Activity {
         // Configure WebView clients for both Muse and In-App Browser
         configureMuseWebView();
         configureBrowserWebView();
+        applyChatBg(true);
 
         // Sync UI immediately if the user taps "停止" on the foreground notification
         holder.setKeepAliveStateListener(new TabWebViewHolder.KeepAliveStateListener() {
@@ -265,6 +290,8 @@ public abstract class BaseTabActivity extends Activity {
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT));
                     configureMuseWebView();
+                    chatBgCssKey = "";
+                    applyChatBg(true);
                 }
                 syncUiState();
                 Toast.makeText(BaseTabActivity.this,
@@ -549,6 +576,7 @@ public abstract class BaseTabActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 holder.noteUrl(false, url);
+                applyChatBg(true);
             }
 
             @Override
@@ -904,6 +932,7 @@ public abstract class BaseTabActivity extends Activity {
         final int ID_ADBLOCK = 9;
         final int ID_HUMAN = 10;
         final int ID_STEALTH = 11;
+        final int ID_CHAT_BG = 12;
 
         popup.getMenu().add(0, ID_RELOAD, 0, "再読込");
         popup.getMenu().add(0, ID_BRIDGE, 1, "自動操作ブリッジ設定（Muse VM連携）");
@@ -924,6 +953,7 @@ public abstract class BaseTabActivity extends Activity {
         popup.getMenu().add(0, ID_AUDIT, 7, "操作履歴（監査ログ）");
         popup.getMenu().add(0, ID_RENAME, 8, "このタブの名前を変更");
         popup.getMenu().add(0, ID_STEALTH, 9, "忍ブラウザ（シークレット）を開く");
+        popup.getMenu().add(0, ID_CHAT_BG, 10, "チャット背景の設定");
 
         popup.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
             @Override
@@ -993,6 +1023,9 @@ public abstract class BaseTabActivity extends Activity {
                     case ID_STEALTH:
                         startActivity(new Intent(BaseTabActivity.this,
                                 StealthBrowserActivity.class));
+                        return true;
+                    case ID_CHAT_BG:
+                        showChatBgDialog();
                         return true;
                     case ID_RENAME:
                         showRenameDialog(tabIndex());
@@ -1284,8 +1317,330 @@ public abstract class BaseTabActivity extends Activity {
         }
     }
 
+
+    // ------------------------------------------------------------------
+    // Chat background (theme color / wallpaper behind the muse.ai view)
+    // ------------------------------------------------------------------
+
+    /**
+     * Applies the per-tab chat background: native layers behind museWebView
+     * plus a lightweight CSS transparency injection for the page's outer
+     * containers only. Hidden (and CSS removed) while the in-app browser
+     * is showing or the mode is OFF.
+     */
+    private void applyChatBg(boolean forceCss) {
+        if (webContainer == null || museWebView == null || holder == null) return;
+        if (chatBgCfg == null) {
+            chatBgCfg = ChatBgConfig.load(this, tabIndex());
+        }
+        boolean active = chatBgCfg.isActive() && !holder.isBrowserVisible();
+        String key = active ? chatBgCfg.mode : "off";
+        if (active && ChatBgConfig.MODE_IMAGE.equals(chatBgCfg.mode)) {
+            java.io.File img = ChatBgConfig.imageFile(this, tabIndex());
+            if (img.exists()) {
+                if (chatBgBitmap == null || chatBgBitmapMtime != img.lastModified()) {
+                    Bitmap bmp = BitmapFactory.decodeFile(img.getAbsolutePath());
+                    if (bmp != null) {
+                        chatBgBitmap = bmp;
+                        chatBgBitmapMtime = img.lastModified();
+                        chatBgImage.setImageBitmap(bmp);
+                    }
+                }
+                chatBgImage.setVisibility(View.VISIBLE);
+                int base = "dark".equals(chatBgCfg.overlayTone)
+                        ? Color.BLACK : Color.WHITE;
+                chatBgOverlay.setBackgroundColor(Color.argb(
+                        chatBgCfg.overlayAlpha * 255 / 100,
+                        Color.red(base), Color.green(base), Color.blue(base)));
+                chatBgOverlay.setVisibility(View.VISIBLE);
+            } else {
+                active = false;
+                key = "off";
+            }
+        } else if (active) {
+            chatBgImage.setVisibility(View.GONE);
+            try {
+                chatBgOverlay.setBackgroundColor(Color.parseColor(chatBgCfg.color));
+            } catch (Exception e) {
+                chatBgOverlay.setBackgroundColor(Color.parseColor("#F5ECD7"));
+            }
+            chatBgOverlay.setVisibility(View.VISIBLE);
+        }
+        if (!active) {
+            chatBgImage.setVisibility(View.GONE);
+            chatBgOverlay.setVisibility(View.GONE);
+        }
+        museWebView.setBackgroundColor(active ? Color.TRANSPARENT : colorRootBg);
+        if (forceCss || !key.equals(chatBgCssKey)) {
+            chatBgCssKey = key;
+            injectChatBgCss(active);
+        }
+    }
+
+    private void injectChatBgCss(boolean active) {
+        if (museWebView == null) return;
+        String js;
+        if (active) {
+            js = "(function(){"
+                    + "var id='park-chat-bg';"
+                    + "var el=document.getElementById(id);"
+                    + "if(!el){el=document.createElement('style');el.id=id;"
+                    + "(document.head||document.documentElement).appendChild(el);}"
+                    + "el.textContent='html,body,#__next,#root,main"
+                    + "{background:transparent !important;}';"
+                    + "})()";
+        } else {
+            js = "(function(){var el=document.getElementById('park-chat-bg');"
+                    + "if(el)el.remove();})()";
+        }
+        try {
+            museWebView.evaluateJavascript(js, null);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void showChatBgDialog() {
+        final ChatBgConfig cur = ChatBgConfig.load(this, tabIndex());
+        final String[] pendingMode = {cur.mode};
+        final String[] pendingColor = {cur.color};
+        final String[] pendingTone = {cur.overlayTone};
+
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(48, 24, 48, 8);
+
+        TextView modeLabel = new TextView(this);
+        modeLabel.setText("モード");
+        form.addView(modeLabel);
+        RadioGroup modeGroup = new RadioGroup(this);
+        modeGroup.setOrientation(RadioGroup.HORIZONTAL);
+        final RadioButton rbOff = new RadioButton(this);
+        rbOff.setText("OFF（標準）");
+        final RadioButton rbColor = new RadioButton(this);
+        rbColor.setText("テーマカラー");
+        final RadioButton rbImage = new RadioButton(this);
+        rbImage.setText("壁紙画像");
+        modeGroup.addView(rbOff);
+        modeGroup.addView(rbColor);
+        modeGroup.addView(rbImage);
+        if (ChatBgConfig.MODE_COLOR.equals(cur.mode)) rbColor.setChecked(true);
+        else if (ChatBgConfig.MODE_IMAGE.equals(cur.mode)) rbImage.setChecked(true);
+        else rbOff.setChecked(true);
+        modeGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(RadioGroup group, int checkedId) {
+                if (rbColor.isChecked()) pendingMode[0] = ChatBgConfig.MODE_COLOR;
+                else if (rbImage.isChecked()) pendingMode[0] = ChatBgConfig.MODE_IMAGE;
+                else pendingMode[0] = ChatBgConfig.MODE_OFF;
+            }
+        });
+        form.addView(modeGroup);
+
+        TextView colorLabel = new TextView(this);
+        colorLabel.setText("テーマカラー（タップで選択）");
+        colorLabel.setPadding(0, 24, 0, 4);
+        form.addView(colorLabel);
+        final EditText hexInput = new EditText(this);
+        hexInput.setHint("#RRGGBB");
+        hexInput.setText(cur.color);
+        hexInput.setSingleLine(true);
+        String[][] presets = {
+                {"桜", "#FFF5F7"}, {"きなこ", "#F5ECD7"}, {"そら", "#EAF4F4"},
+                {"よる", "#1E222B"}, {"漆黒", "#000000"}};
+        LinearLayout presetRow = new LinearLayout(this);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (final String[] preset : presets) {
+            Button b = new Button(this);
+            b.setText(preset[0]);
+            b.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    pendingColor[0] = preset[1];
+                    hexInput.setText(preset[1]);
+                    rbColor.setChecked(true);
+                }
+            });
+            presetRow.addView(b);
+        }
+        form.addView(presetRow);
+        form.addView(hexInput);
+
+        TextView imageLabel = new TextView(this);
+        imageLabel.setText("壁紙画像");
+        imageLabel.setPadding(0, 24, 0, 4);
+        form.addView(imageLabel);
+        chatBgImageStatus = new TextView(this);
+        chatBgImageStatus.setText(ChatBgConfig.imageFile(this, tabIndex()).exists()
+                ? "画像：設定済み" : "画像：未設定");
+        form.addView(chatBgImageStatus);
+        Button pick = new Button(this);
+        pick.setText("画像を選ぶ");
+        pick.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                rbImage.setChecked(true);
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("image/*");
+                try {
+                    startActivityForResult(intent, CHAT_BG_IMAGE_REQUEST);
+                } catch (Exception e) {
+                    Toast.makeText(BaseTabActivity.this,
+                            "画像を選べるアプリが見つかりません",
+                            Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+        form.addView(pick);
+
+        TextView toneLabel = new TextView(this);
+        toneLabel.setText("壁紙の上の膜（読みやすさ調整）");
+        toneLabel.setPadding(0, 24, 0, 4);
+        form.addView(toneLabel);
+        RadioGroup toneGroup = new RadioGroup(this);
+        toneGroup.setOrientation(RadioGroup.HORIZONTAL);
+        final RadioButton rbLight = new RadioButton(this);
+        rbLight.setText("白系");
+        final RadioButton rbDark = new RadioButton(this);
+        rbDark.setText("黒系");
+        toneGroup.addView(rbLight);
+        toneGroup.addView(rbDark);
+        if ("dark".equals(cur.overlayTone)) rbDark.setChecked(true);
+        else rbLight.setChecked(true);
+        toneGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(RadioGroup group, int checkedId) {
+                pendingTone[0] = rbDark.isChecked() ? "dark" : "light";
+            }
+        });
+        form.addView(toneGroup);
+
+        final TextView alphaLabel = new TextView(this);
+        alphaLabel.setText("膜の濃さ：" + cur.overlayAlpha + "%");
+        form.addView(alphaLabel);
+        final SeekBar alphaBar = new SeekBar(this);
+        alphaBar.setMax(85);
+        alphaBar.setProgress(cur.overlayAlpha);
+        alphaBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                alphaLabel.setText("膜の濃さ：" + progress + "%");
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+        form.addView(alphaBar);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+
+        new AlertDialog.Builder(this)
+                .setTitle("チャット背景の設定（このタブ）")
+                .setView(scroll)
+                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        String hex = hexInput.getText().toString().trim();
+                        if (hex.matches("#[0-9a-fA-F]{6}")) {
+                            pendingColor[0] = hex;
+                        }
+                        ChatBgConfig next = new ChatBgConfig(
+                                pendingMode[0], pendingColor[0], pendingTone[0],
+                                alphaBar.getProgress());
+                        // Commit a freshly picked image, or clean up on OFF.
+                        java.io.File tmp = ChatBgConfig.tempImageFile(
+                                BaseTabActivity.this, tabIndex());
+                        java.io.File dst = ChatBgConfig.imageFile(
+                                BaseTabActivity.this, tabIndex());
+                        if (tmp.exists()) {
+                            if (dst.exists()) dst.delete();
+                            tmp.renameTo(dst);
+                            chatBgBitmapMtime = -1;
+                        }
+                        if (ChatBgConfig.MODE_OFF.equals(next.mode) && dst.exists()) {
+                            dst.delete();
+                            chatBgBitmap = null;
+                            chatBgBitmapMtime = -1;
+                        }
+                        ChatBgConfig.save(BaseTabActivity.this, tabIndex(), next);
+                        chatBgCfg = next;
+                        chatBgCssKey = "";
+                        applyChatBg(true);
+                        Toast.makeText(BaseTabActivity.this,
+                                "チャット背景を保存しました",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("キャンセル", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        java.io.File tmp = ChatBgConfig.tempImageFile(
+                                BaseTabActivity.this, tabIndex());
+                        if (tmp.exists()) tmp.delete();
+                    }
+                })
+                .show();
+    }
+
+    /** Decodes the picked image, downscales to max 1280px, saves as JPEG. */
+    private void saveChatBgImage(Uri uri) {
+        java.io.InputStream in = null;
+        java.io.FileOutputStream out = null;
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            in = getContentResolver().openInputStream(uri);
+            BitmapFactory.decodeStream(in, null, bounds);
+            in.close();
+            int sample = 1;
+            int longest = Math.max(bounds.outWidth, bounds.outHeight);
+            while (longest / (sample * 2) >= 1280) sample *= 2;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            in = getContentResolver().openInputStream(uri);
+            Bitmap bmp = BitmapFactory.decodeStream(in, null, opts);
+            in.close();
+            in = null;
+            if (bmp == null) throw new Exception("decode failed");
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            int max = Math.max(w, h);
+            if (max > 1280) {
+                float scale = 1280f / max;
+                Bitmap scaled = Bitmap.createScaledBitmap(bmp,
+                        Math.round(w * scale), Math.round(h * scale), true);
+                if (scaled != bmp) bmp.recycle();
+                bmp = scaled;
+            }
+            out = new java.io.FileOutputStream(
+                    ChatBgConfig.tempImageFile(this, tabIndex()));
+            bmp.compress(Bitmap.CompressFormat.JPEG, 80, out);
+            out.close();
+            out = null;
+            bmp.recycle();
+            if (chatBgImageStatus != null) {
+                chatBgImageStatus.setText("画像：選択済み（保存で反映）");
+            }
+            Toast.makeText(this, "画像を選びました。保存で反映されます",
+                    Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "画像を読み込めませんでした",
+                    Toast.LENGTH_SHORT).show();
+        } finally {
+            if (in != null) {
+                try { in.close(); } catch (Exception ignored) {}
+            }
+            if (out != null) {
+                try { out.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
     private void syncUiState() {
         boolean browserMode = holder.isBrowserVisible();
+        applyChatBg(false);
         if (museWebView != null) {
             museWebView.setVisibility(browserMode ? View.GONE : View.VISIBLE);
         }
@@ -1349,6 +1704,12 @@ public abstract class BaseTabActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == CHAT_BG_IMAGE_REQUEST) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                saveChatBgImage(data.getData());
+            }
+            return;
+        }
         if (requestCode != FILE_CHOOSER_REQUEST || filePathCallback == null) {
             return;
         }
