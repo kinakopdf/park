@@ -308,7 +308,10 @@ public abstract class BaseTabActivity extends Activity {
             if (savedInstanceState != null) {
                 museWebView.restoreState(savedInstanceState);
             } else {
-                museWebView.loadUrl("https://muse.ai/");
+                // Restore this tab's last chat instead of the root page,
+                // so tab switches after a process restart do not land
+                // on the main chat (mis-send risk).
+                museWebView.loadUrl(rememberedMuseUrl());
             }
             holder.markMuseLoaded();
         }
@@ -545,6 +548,25 @@ public abstract class BaseTabActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
+    private void rememberMuseUrl(String url) {
+        if (url == null) return;
+        String host = Uri.parse(url).getHost();
+        if (host == null || !(host.equals("muse.ai")
+                || host.endsWith(".muse.ai"))) {
+            return;
+        }
+        getSharedPreferences("park_tab_state", Context.MODE_PRIVATE)
+                .edit()
+                .putString("muse_url_tab" + tabIndex(), url)
+                .apply();
+    }
+
+    private String rememberedMuseUrl() {
+        String url = getSharedPreferences("park_tab_state", Context.MODE_PRIVATE)
+                .getString("muse_url_tab" + tabIndex(), null);
+        return url != null && url.startsWith("https://") ? url : "https://muse.ai/";
+    }
+
     private void configureMuseWebView() {
         museWebView.setWebViewClient(new WebViewClient() {
             @Override
@@ -581,9 +603,18 @@ public abstract class BaseTabActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 holder.noteUrl(false, url);
+                rememberMuseUrl(url);
                 applyChatBg(true);
                 injectKeyboardCloseHelper(view, url);
                 injectBlobDownloadHelper(view, url);
+            }
+
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String url,
+                                               boolean isReload) {
+                super.doUpdateVisitedHistory(view, url, isReload);
+                // SPA chat switches change the URL without a page load.
+                rememberMuseUrl(url);
             }
 
             @Override
