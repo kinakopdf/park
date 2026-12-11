@@ -120,6 +120,24 @@ public final class BrowserBridgeClient {
         return result.optString("error", "");
     }
 
+    /**
+     * Reloads settings from disk for each command so menu toggles
+     * (humanMode, allowedDomains, allowEval, ...) take effect without
+     * restarting the bridge loop. Relay channels/token still come from
+     * the loop config; changing those restarts the loop via settings save.
+     */
+    private BridgeConfig freshConfig(BridgeConfig loopCfg) {
+        try {
+            BridgeConfig fresh = BridgeConfig.load(appContext, tabIndex);
+            return new BridgeConfig(loopCfg.enabled, loopCfg.relayUrl, loopCfg.token,
+                    fresh.allowEval, loopCfg.gasUrl, loopCfg.workersUrl,
+                    fresh.uaCompat, fresh.allowedDomains, fresh.adBlock,
+                    fresh.humanMode);
+        } catch (Exception e) {
+            return loopCfg;
+        }
+    }
+
     public synchronized void startOrReload() {
         stopThreads();
         final BridgeConfig cfg = BridgeConfig.load(appContext, tabIndex);
@@ -330,7 +348,7 @@ public final class BrowserBridgeClient {
             statusMessage = "実行中: " + action;
 
             TabWebViewHolder holder = TabWebViewHolder.getOrCreate(appContext, tabIndex);
-            JSONObject result = BrowserAutomationEngine.execute(holder, cfg, cmd);
+            JSONObject result = BrowserAutomationEngine.execute(holder, freshConfig(cfg), cmd);
 
             // Finishing a command is activity too: the fast window runs from
             // here, and the CLI is told how long it lasts (epoch seconds).
@@ -633,7 +651,7 @@ public final class BrowserBridgeClient {
             statusMessage = "実行中: " + action;
 
             TabWebViewHolder holder = TabWebViewHolder.getOrCreate(appContext, tabIndex);
-            JSONObject result = BrowserAutomationEngine.execute(holder, cfg, cmd);
+            JSONObject result = BrowserAutomationEngine.execute(holder, freshConfig(cfg), cmd);
 
             String encryptedResult = encryptResultFittingNtfy(cfg.token, cmdId, result);
             boolean sent = publishNtfyWithRetry(resTopic, encryptedResult);
@@ -744,7 +762,7 @@ public final class BrowserBridgeClient {
                     statusMessage = "実行中: " + action;
 
                     TabWebViewHolder holder = TabWebViewHolder.getOrCreate(appContext, tabIndex);
-                    JSONObject result = BrowserAutomationEngine.execute(holder, cfg, cmd);
+                    JSONObject result = BrowserAutomationEngine.execute(holder, freshConfig(cfg), cmd);
                     String postErr = postCustomResultWithRetry(cfg, cmdId, result);
                     statusMessage = postErr == null
                             ? ("待機中（最終実行: " + action + "）")
