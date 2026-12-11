@@ -1,0 +1,1 @@
+v3.0.8 - Click occlusion/disabled checks, read --diff, share choices, ad/tracker blocking, human-like operation mode (off by default), stealth browser, chat background customization.
