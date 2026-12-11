@@ -1,0 +1,1 @@
+Instant settings toggles, keyboard closes after send + Enter for newline, chat background improvements (12 pastel colors, tab bar tint, wallpaper detection), attachment downloads, per-tab chat restore. Stealth browser removed for now.

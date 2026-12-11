@@ -1,10 +1,10 @@
-# Muse へそのまま渡す説明文・指示書（パーク v3.0.9 Google Apps Script サーバー不要版）
+# Muse へそのまま渡す説明文・指示書（パーク v3.0.10 Google Apps Script サーバー不要版）
 
 以下をそのまま自分の Muse に渡して使ってください。
 
 ---
 
-## このキット（パーク v3.0.9）の仕組み
+## このキット（パーク v3.0.10）の仕組み
 
 - **サーバー契約不要・新規登録不要・無料・固定 URL** で、あなたの VM（Muse Secure VM）とユーザーのスマホ上の「パーク」をつなぐ自動操作キットです。
 - 中継には、ユーザー自身の Google アカウントで作った **Google Apps Script（`https://script.google.com/macros/s/.../exec`）** を使います。
@@ -14,7 +14,7 @@
 ## 初回セットアップ手順
 
 ### ステップ1：APK をビルドしてユーザーに渡す（Muse が実行）
-- 既存の `kinakopdf/house` の `app/res/`（アイコン）を残したまま、このキットの `app/` を上書きして `./app/build.sh` を実行し、`app/out/house.apk`（versionName 3.0.9）をユーザーに渡してインストールしてもらってください。
+- 既存の `kinakopdf/house` の `app/res/`（アイコン）を残したまま、このキットの `app/` を上書きして `./app/build.sh` を実行し、`app/out/house.apk`（versionName 3.0.10）をユーザーに渡してインストールしてもらってください。
 
 ### ステップ2：ユーザーに Google Apps Script をデプロイしてもらう（初回のみ約2分）
 - 同梱の `gas/Code.gs` をユーザーに渡し、次の手順でウェブアプリ URL を発行してもらってください：
