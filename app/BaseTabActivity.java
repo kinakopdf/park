@@ -19,6 +19,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Message;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -580,6 +581,7 @@ public abstract class BaseTabActivity extends Activity {
                 holder.noteUrl(false, url);
                 applyChatBg(true);
                 injectKeyboardCloseHelper(view, url);
+                injectBlobDownloadHelper(view, url);
             }
 
             @Override
@@ -592,6 +594,7 @@ public abstract class BaseTabActivity extends Activity {
         });
         museWebView.setWebChromeClient(createSharedChromeClient(false));
         museWebView.setDownloadListener(createDownloadListener());
+        museWebView.addJavascriptInterface(new ParkDownloadBridge(), "ParkDownload");
     }
 
     private void configureBrowserWebView() {
@@ -791,6 +794,117 @@ public abstract class BaseTabActivity extends Activity {
                 })
                 .setCancelable(false)
                 .show();
+    }
+
+    /**
+     * muse.ai serves attachments as blob: URLs, which Android WebView
+     * never surfaces to DownloadListener (tapping does nothing). Intercept
+     * blob/download anchor clicks, read the blob in-page, and hand the
+     * bytes to ParkDownloadBridge to save into Downloads.
+     */
+    private void injectBlobDownloadHelper(WebView view, String url) {
+        if (view == null || url == null) return;
+        String host = Uri.parse(url).getHost();
+        if (host == null || !(host.equals("muse.ai") || host.endsWith(".muse.ai"))) {
+            return;
+        }
+        String js = "(function(){"
+                + "if(window.__parkBlobDl) return; window.__parkBlobDl=true;"
+                + "document.addEventListener('click', function(e){"
+                + "  var a=e.target && e.target.closest ? e.target.closest('a') : null;"
+                + "  if(!a || !a.href) return;"
+                + "  var isBlob=a.href.indexOf('blob:')===0;"
+                + "  var isData=a.href.indexOf('data:')===0;"
+                + "  if(!isBlob && !isData) return;"
+                + "  e.preventDefault(); e.stopPropagation();"
+                + "  var name=a.getAttribute('download') || 'download';"
+                + "  fetch(a.href).then(function(r){return r.blob();})"
+                + "  .then(function(blob){"
+                + "    var reader=new FileReader();"
+                + "    reader.onload=function(){"
+                + "      var b64=String(reader.result).split(',')[1] || '';"
+                + "      window.ParkDownload.save(name, blob.type || '', b64);"
+                + "    };"
+                + "    reader.readAsDataURL(blob);"
+                + "  }).catch(function(err){"
+                + "    window.ParkDownload.error(String(err));"
+                + "  });"
+                + "}, true);"
+                + "})()";
+        try {
+            view.evaluateJavascript(js, null);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Saves blob-download bytes handed over from the muse.ai page. */
+    public final class ParkDownloadBridge {
+        @android.webkit.JavascriptInterface
+        public void save(final String name, final String mime, final String base64) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        byte[] bytes = android.util.Base64.decode(base64,
+                                android.util.Base64.DEFAULT);
+                        String safeName = name == null ? "download"
+                                : name.replaceAll("[\\\\/:*?\"<>|]", "_");
+                        if (safeName.isEmpty()) safeName = "download";
+                        Uri saved = saveToDownloads(safeName,
+                                mime == null || mime.isEmpty()
+                                        ? "application/octet-stream" : mime, bytes);
+                        Toast.makeText(BaseTabActivity.this,
+                                saved != null ? "ダウンロード完了: " + safeName
+                                        : "ダウンロードに失敗しました",
+                                Toast.LENGTH_LONG).show();
+                    } catch (Exception e) {
+                        Toast.makeText(BaseTabActivity.this,
+                                "ダウンロードに失敗しました: " + e.getMessage(),
+                                Toast.LENGTH_LONG).show();
+                    }
+                }
+            });
+        }
+
+        @android.webkit.JavascriptInterface
+        public void error(final String message) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    Toast.makeText(BaseTabActivity.this,
+                            "ダウンロードに失敗しました: " + message,
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        }
+    }
+
+    private Uri saveToDownloads(String fileName, String mime, byte[] bytes)
+            throws Exception {
+        if (Build.VERSION.SDK_INT >= 29) {
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+            values.put(MediaStore.Downloads.MIME_TYPE, mime);
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
+            Uri uri = getContentResolver().insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) return null;
+            try (java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
+                out.write(bytes);
+            }
+            values.clear();
+            values.put(MediaStore.Downloads.IS_PENDING, 0);
+            getContentResolver().update(uri, values, null, null);
+            return uri;
+        }
+        java.io.File dir = Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS);
+        if (!dir.exists()) dir.mkdirs();
+        java.io.File file = new java.io.File(dir, fileName);
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
+            out.write(bytes);
+        }
+        return Uri.fromFile(file);
     }
 
     private DownloadListener createDownloadListener() {
