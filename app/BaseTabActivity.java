@@ -903,6 +903,7 @@ public abstract class BaseTabActivity extends Activity {
         final int ID_AUDIT = 8;
         final int ID_ADBLOCK = 9;
         final int ID_HUMAN = 10;
+        final int ID_STEALTH = 11;
 
         popup.getMenu().add(0, ID_RELOAD, 0, "再読込");
         popup.getMenu().add(0, ID_BRIDGE, 1, "自動操作ブリッジ設定（Muse VM連携）");
@@ -922,6 +923,7 @@ public abstract class BaseTabActivity extends Activity {
         popup.getMenu().add(0, ID_CHROME, 6, "現在のページを外部ブラウザで開く");
         popup.getMenu().add(0, ID_AUDIT, 7, "操作履歴（監査ログ）");
         popup.getMenu().add(0, ID_RENAME, 8, "このタブの名前を変更");
+        popup.getMenu().add(0, ID_STEALTH, 9, "忍ブラウザ（シークレット）を開く");
 
         popup.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
             @Override
@@ -987,6 +989,10 @@ public abstract class BaseTabActivity extends Activity {
                     }
                     case ID_AUDIT:
                         showAuditLogDialog();
+                        return true;
+                    case ID_STEALTH:
+                        startActivity(new Intent(BaseTabActivity.this,
+                                StealthBrowserActivity.class));
                         return true;
                     case ID_RENAME:
                         showRenameDialog(tabIndex());

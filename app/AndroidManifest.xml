@@ -64,6 +64,16 @@
             </intent-filter>
         </activity>
 
+        <!-- 忍ブラウザ: isolated stealth browser, no keep-alive, wipe on exit -->
+        <activity
+            android:name=".StealthBrowserActivity"
+            android:process=":stealth"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout"
+            android:theme="@style/AppTheme" />
+
         <!-- Per-process Foreground Services (Keep-Alive + Automation Bridge) -->
         <service
             android:name=".Tab1KeepAliveService"

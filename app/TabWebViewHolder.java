@@ -82,7 +82,7 @@ public final class TabWebViewHolder {
         adBlockEnabled = BridgeConfig.load(appContext, tabIndex).adBlock;
     }
 
-    private static final String[] AD_DOMAINS = {
+    public static final String[] AD_DOMAINS = {
             "doubleclick.net", "googlesyndication.com", "googleadservices.com",
             "googletagmanager.com", "google-analytics.com", "adservice.google.com",
             "amazon-adsystem.com", "ads-twitter.com", "criteo.com",
@@ -101,12 +101,9 @@ public final class TabWebViewHolder {
         }
         String host = request.getUrl() != null ? request.getUrl().getHost() : null;
         if (host == null) return null;
-        host = host.toLowerCase(java.util.Locale.ROOT);
-        for (String domain : AD_DOMAINS) {
-            if (host.equals(domain) || host.endsWith("." + domain)) {
-                return new WebResourceResponse("text/plain", "utf-8",
-                        new ByteArrayInputStream(new byte[0]));
-            }
+        if (isAdHost(host)) {
+            return new WebResourceResponse("text/plain", "utf-8",
+                    new ByteArrayInputStream(new byte[0]));
         }
         return null;
     }
@@ -249,6 +246,16 @@ public final class TabWebViewHolder {
         } else {
             lastMuseUrl = url;
         }
+    }
+
+    /** True when the host is a known ad/tracker domain (subdomains included). */
+    public static boolean isAdHost(String host) {
+        if (host == null) return false;
+        String h = host.toLowerCase(java.util.Locale.ROOT);
+        for (String domain : AD_DOMAINS) {
+            if (h.equals(domain) || h.endsWith("." + domain)) return true;
+        }
+        return false;
     }
 
     /**
