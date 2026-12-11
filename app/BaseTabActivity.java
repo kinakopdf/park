@@ -600,25 +600,6 @@ public abstract class BaseTabActivity extends Activity {
             }
 
             @Override
-            public WebResourceResponse shouldInterceptRequest(WebView view,
-                                                              WebResourceRequest request) {
-                Uri uri = request.getUrl();
-                if ("muse.ai".equals(uri.getHost())
-                        && "/__park_bg__.jpg".equals(uri.getPath())) {
-                    java.io.File img = ChatBgConfig.imageFile(
-                            BaseTabActivity.this, tabIndex());
-                    if (img.exists()) {
-                        try {
-                            return new WebResourceResponse("image/jpeg", null,
-                                    new java.io.FileInputStream(img));
-                        } catch (Exception ignored) {
-                        }
-                    }
-                }
-                return super.shouldInterceptRequest(view, request);
-            }
-
-            @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 holder.noteUrl(false, url);

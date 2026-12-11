@@ -861,6 +861,21 @@ public final class BrowserBridgeClient {
                         continue;
                     }
                     String cmdId = cmd.optString("id", "");
+                    if (!cmdId.isEmpty()) {
+                        boolean duplicate;
+                        synchronized (processedGasCmdIds) {
+                            duplicate = processedGasCmdIds.contains(cmdId);
+                            if (!duplicate) {
+                                processedGasCmdIds.add(cmdId);
+                                while (processedGasCmdIds.size() > MAX_PROCESSED_CMD_IDS) {
+                                    java.util.Iterator<String> it = processedGasCmdIds.iterator();
+                                    it.next();
+                                    it.remove();
+                                }
+                            }
+                        }
+                        if (duplicate) continue; // replay: never re-execute
+                    }
                     String action = cmd.optString("action", "");
                     statusMessage = "実行中: " + action;
 
