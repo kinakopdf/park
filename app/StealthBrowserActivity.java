@@ -4,8 +4,11 @@ import android.app.Activity;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
+import android.graphics.Insets;
+import android.view.WindowInsets;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
@@ -22,6 +25,8 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import java.io.ByteArrayInputStream;
 
@@ -41,6 +46,7 @@ public class StealthBrowserActivity extends Activity {
     private WebView webView;
     private EditText urlInput;
     private boolean wiped;
+    private Object backInvokedCallback; // OnBackInvokedCallback on API 33+
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -63,6 +69,21 @@ public class StealthBrowserActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#263238"));
+
+        // Edge-to-edge on Android 15/16: keep the toolbar clear of the
+        // status bar (same approach as BaseTabActivity).
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override
+                public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                    Insets bars = insets.getInsets(
+                            WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
+                    v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                    return insets;
+                }
+            });
+        }
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -179,6 +200,24 @@ public class StealthBrowserActivity extends Activity {
         root.addView(webView);
         setContentView(root);
         webView.loadUrl("about:blank");
+
+        // enableOnBackInvokedCallback=true means onBackPressed() is not
+        // called on Android 13+; register the gesture callback instead.
+        if (Build.VERSION.SDK_INT >= 33) {
+            OnBackInvokedCallback cb = new OnBackInvokedCallback() {
+                @Override
+                public void onBackInvoked() {
+                    if (webView != null && webView.canGoBack()) {
+                        webView.goBack();
+                    } else {
+                        finish();
+                    }
+                }
+            };
+            backInvokedCallback = cb;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+        }
     }
 
     private Button barButton(String text) {
@@ -241,6 +280,12 @@ public class StealthBrowserActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33
+                && backInvokedCallback instanceof OnBackInvokedCallback) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
+                    (OnBackInvokedCallback) backInvokedCallback);
+            backInvokedCallback = null;
+        }
         wipe();
         if (webView != null) {
             try {

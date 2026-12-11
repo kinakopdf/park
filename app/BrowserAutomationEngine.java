@@ -232,9 +232,13 @@ public final class BrowserAutomationEngine {
         final double cssY = point.optDouble("y", 0);
         final AtomicReference<Boolean> visible = new AtomicReference<>(false);
         final AtomicReference<Float> scale = new AtomicReference<>(1f);
+        final AtomicReference<Integer> wvW = new AtomicReference<>(0);
+        final AtomicReference<Integer> wvH = new AtomicReference<>(0);
         runOnMainSync(new Runnable() {
             @Override
             public void run() {
+                wvW.set(wv.getWidth());
+                wvH.set(wv.getHeight());
                 visible.set(wv.getWidth() > 0 && wv.getHeight() > 0
                         && wv.isShown()
                         && wv.getWindowVisibility() == View.VISIBLE);
@@ -242,10 +246,11 @@ public final class BrowserAutomationEngine {
                 scale.set(s > 0 ? s : wv.getResources().getDisplayMetrics().density);
             }
         });
+        final float x = (float) (cssX * scale.get());
+        final float y = (float) (cssY * scale.get());
+        boolean inBounds = x >= 0 && x < wvW.get() && y >= 0 && y < wvH.get();
         String method;
-        if (visible.get()) {
-            final float x = (float) (cssX * scale.get());
-            final float y = (float) (cssY * scale.get());
+        if (visible.get() && inBounds) {
             final long downTime = SystemClock.uptimeMillis();
             runOnMainSync(new Runnable() {
                 @Override

@@ -77,7 +77,7 @@ public abstract class BaseTabActivity extends Activity {
     protected abstract int tabIndex(); // 1..3
 
     private static final int FILE_CHOOSER_REQUEST = 1001;
-    private static final int CHAT_BG_IMAGE_REQUEST = 1002;
+    private static final int CHAT_BG_IMAGE_REQUEST = 1004;
     private static final int NOTIF_PERM_REQUEST = 1002;
     private static final int MEDIA_PERM_REQUEST = 1003;
 
