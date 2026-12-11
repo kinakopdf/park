@@ -1,0 +1,1 @@
+Re-audit fixes: download confirmation and single-flight, generation-managed polling loops, untrusted markers on all command results.

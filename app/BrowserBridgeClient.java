@@ -64,6 +64,8 @@ public final class BrowserBridgeClient {
     private volatile long lastActivityAnyMs = 0L;
 
     private volatile boolean running;
+    private final java.util.concurrent.atomic.AtomicLong generation =
+            new java.util.concurrent.atomic.AtomicLong(0);
     /** Wall-clock time of the most recent poll-loop iteration (watchdog evidence). */
     private volatile long lastPollAtMs = 0L;
     private volatile String statusMessage = "停止中";
@@ -165,6 +167,7 @@ public final class BrowserBridgeClient {
             return;
         }
         running = true;
+        final long gen = generation.incrementAndGet();
         // Stamp now so the keep-alive watchdog does not immediately treat a
         // fresh (re)start as stalled.
         lastPollAtMs = System.currentTimeMillis();
@@ -179,11 +182,11 @@ public final class BrowserBridgeClient {
             @Override
             public void run() {
                 if (cfg.hasRelayChannels()) {
-                    relayPollLoop(cfg);
+                    relayPollLoop(cfg, gen);
                 } else if (cfg.isNtfyMode()) {
-                    ntfyStreamLoop(cfg);
+                    ntfyStreamLoop(cfg, gen);
                 } else {
-                    customRelayPollLoop(cfg);
+                    customRelayPollLoop(cfg, gen);
                 }
             }
         }, "house-bridge-tab" + tabIndex);
@@ -198,6 +201,7 @@ public final class BrowserBridgeClient {
 
     private synchronized void stopThreads() {
         running = false;
+        generation.incrementAndGet();
         HttpURLConnection c = activeConn;
         if (c != null) {
             try {
@@ -250,7 +254,9 @@ public final class BrowserBridgeClient {
         Thread beat = new Thread(new Runnable() {
             @Override
             public void run() {
-                while (!done.get()) {
+                long beatStart = System.currentTimeMillis();
+                while (!done.get()
+                        && System.currentTimeMillis() - beatStart < 180_000L) {
                     lastPollAtMs = System.currentTimeMillis();
                     try {
                         Thread.sleep(10_000L);
@@ -271,7 +277,7 @@ public final class BrowserBridgeClient {
         }
     }
 
-    private void relayPollLoop(BridgeConfig cfg) {
+    private void relayPollLoop(BridgeConfig cfg, long gen) {
         String chan;
         try {
             chan = BridgeCrypto.deriveTopic(cfg.token,
@@ -289,7 +295,7 @@ public final class BrowserBridgeClient {
             channels.add(new RelayChannel(subUrl, cfg.channelLabel(subUrl), false));
         }
 
-        while (running && !Thread.currentThread().isInterrupted()) {
+        while (running && generation.get() == gen && !Thread.currentThread().isInterrupted()) {
             lastPollAtMs = System.currentTimeMillis();
             long now = System.currentTimeMillis();
             long sleepMs = Long.MAX_VALUE;
@@ -621,7 +627,7 @@ public final class BrowserBridgeClient {
     // ------------------------------------------------------------------
     // Mode 2: Serverless ntfy.sh E2EE NDJSON streaming
     // ------------------------------------------------------------------
-    private void ntfyStreamLoop(BridgeConfig cfg) {
+    private void ntfyStreamLoop(BridgeConfig cfg, long gen) {
         long backoffMs = 2000L;
         String lastMsgId = null;
         String cmdTopic;
@@ -634,7 +640,7 @@ public final class BrowserBridgeClient {
             return;
         }
 
-        while (running && !Thread.currentThread().isInterrupted()) {
+        while (running && generation.get() == gen && !Thread.currentThread().isInterrupted()) {
             lastPollAtMs = System.currentTimeMillis();
             HttpURLConnection conn = null;
             try {
@@ -655,7 +661,7 @@ public final class BrowserBridgeClient {
                     try (BufferedReader br = new BufferedReader(
                             new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                         String line;
-                        while (running && (line = br.readLine()) != null) {
+                        while (running && generation.get() == gen && (line = br.readLine()) != null) {
                             // Any received line (incl. keepalive) proves the stream lives.
                             lastPollAtMs = System.currentTimeMillis();
                             if (line.trim().isEmpty()) continue;
@@ -779,9 +785,9 @@ public final class BrowserBridgeClient {
     // ------------------------------------------------------------------
     // Mode 3: Custom HTTPS Relay (relay_server.py)
     // ------------------------------------------------------------------
-    private void customRelayPollLoop(BridgeConfig cfg) {
+    private void customRelayPollLoop(BridgeConfig cfg, long gen) {
         long backoffMs = 2000L;
-        while (running && !Thread.currentThread().isInterrupted()) {
+        while (running && generation.get() == gen && !Thread.currentThread().isInterrupted()) {
             lastPollAtMs = System.currentTimeMillis();
             try {
                 String pollUrl = cfg.relayUrl + "/poll?tab=" + tabIndex + "&timeout=25";

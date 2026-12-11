@@ -882,6 +882,9 @@ public abstract class BaseTabActivity extends Activity {
                 + "  var name=a.getAttribute('download') || 'download';"
                 + "  fetch(a.href).then(function(r){return r.blob();})"
                 + "  .then(function(blob){"
+                + "    if(blob.size>25000000){"
+                + "      window.ParkDownload.error('ファイルが大きすぎます'); return;"
+                + "    }"
                 + "    var reader=new FileReader();"
                 + "    reader.onload=function(){"
                 + "      var b64=String(reader.result).split(',')[1] || '';"
@@ -901,6 +904,9 @@ public abstract class BaseTabActivity extends Activity {
 
     /** Saves blob-download bytes handed over from the muse.ai page. */
     public final class ParkDownloadBridge {
+        private final java.util.concurrent.atomic.AtomicBoolean
+                downloadInFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
+
         @android.webkit.JavascriptInterface
         public void save(final String name, final String mime, final String base64) {
             // Only the muse.ai page itself may save attachments; the
@@ -933,6 +939,47 @@ public abstract class BaseTabActivity extends Activity {
                 error("ファイルが大きすぎます");
                 return;
             }
+            if (!downloadInFlight.compareAndSet(false, true)) {
+                error("ダウンロード処理中です");
+                return;
+            }
+            // The bridge is visible to every frame, so a save always
+            // needs the user's confirmation on screen.
+            final String displayName = name == null ? "download" : name;
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    new android.app.AlertDialog.Builder(BaseTabActivity.this)
+                            .setTitle("ダウンロードしますか？")
+                            .setMessage(displayName)
+                            .setPositiveButton("保存",
+                                    new android.content.DialogInterface.OnClickListener() {
+                                        @Override
+                                        public void onClick(android.content.DialogInterface d, int w) {
+                                            startSave(name, mime, base64);
+                                        }
+                                    })
+                            .setNegativeButton("キャンセル",
+                                    new android.content.DialogInterface.OnClickListener() {
+                                        @Override
+                                        public void onClick(android.content.DialogInterface d, int w) {
+                                            downloadInFlight.set(false);
+                                        }
+                                    })
+                            .setOnCancelListener(
+                                    new android.content.DialogInterface.OnCancelListener() {
+                                        @Override
+                                        public void onCancel(android.content.DialogInterface d) {
+                                            downloadInFlight.set(false);
+                                        }
+                                    })
+                            .show();
+                }
+            });
+        }
+
+        private void startSave(final String name, final String mime,
+                               final String base64) {
             new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -961,6 +1008,8 @@ public abstract class BaseTabActivity extends Activity {
                         });
                     } catch (Throwable e) {
                         error(e.getMessage());
+                    } finally {
+                        downloadInFlight.set(false);
                     }
                 }
             }).start();

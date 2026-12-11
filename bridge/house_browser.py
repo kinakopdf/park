@@ -856,6 +856,10 @@ def main():
 
     if args.cmd == "read" and res.get("ok"):
         res = process_read_result(args, res)
+    elif isinstance(res, dict) and not getattr(args, "raw", False):
+        # Page-derived strings can appear in any command result
+        # (recipe read output, hints/candidates, coveredBy, title...).
+        res = mark_untrusted(dict(res))
 
     print(json.dumps(res, ensure_ascii=False, indent=2))
     if not res.get("ok", False):
