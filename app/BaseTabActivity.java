@@ -1129,9 +1129,11 @@ public abstract class BaseTabActivity extends Activity {
             }
         });
 
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
         new AlertDialog.Builder(this)
                 .setTitle("自動操作ブリッジ設定（タブ" + tabIndex() + "）")
-                .setView(box)
+                .setView(scroll)
                 .setPositiveButton("保存", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {

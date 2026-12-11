@@ -218,8 +218,12 @@ public final class BrowserAutomationEngine {
                     ? "許可ドメイン外のため実行できません: " + targetUrl
                     : null;
         }
-        for (String entry : allowed.split(",")) {
+        for (String entry : allowed.split("[,、\\s]+")) {
             String d = entry.trim().toLowerCase(java.util.Locale.ROOT);
+            if (d.startsWith("https://")) d = d.substring("https://".length());
+            else if (d.startsWith("http://")) d = d.substring("http://".length());
+            int slash = d.indexOf('/');
+            if (slash >= 0) d = d.substring(0, slash);
             if (d.startsWith("*.")) d = d.substring(2);
             if (!d.isEmpty() && (host.equals(d) || host.endsWith("." + d))) {
                 return null;
@@ -747,23 +751,26 @@ public final class BrowserAutomationEngine {
                 android.graphics.Bitmap scaled = targetW >= shot.getWidth()
                         ? shot
                         : android.graphics.Bitmap.createScaledBitmap(shot, targetW, targetH, true);
-                for (int q : qualities) {
-                    java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
-                    scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, baos);
-                    byte[] bytes = baos.toByteArray();
-                    if (best == null || bytes.length < best.length) {
-                        best = bytes;
-                        bestW = scaled.getWidth();
-                        bestH = scaled.getHeight();
+                try {
+                    for (int q : qualities) {
+                        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, baos);
+                        byte[] bytes = baos.toByteArray();
+                        if (best == null || bytes.length < best.length) {
+                            best = bytes;
+                            bestW = scaled.getWidth();
+                            bestH = scaled.getHeight();
+                        }
+                        if (bytes.length <= SCREENSHOT_MAX_JPEG_BYTES) {
+                            best = bytes;
+                            bestW = scaled.getWidth();
+                            bestH = scaled.getHeight();
+                            break outer;
+                        }
                     }
-                    if (bytes.length <= SCREENSHOT_MAX_JPEG_BYTES) {
-                        best = bytes;
-                        bestW = scaled.getWidth();
-                        bestH = scaled.getHeight();
-                        break outer;
-                    }
+                } finally {
+                    if (scaled != shot) scaled.recycle();
                 }
-                if (scaled != shot) scaled.recycle();
             }
             if (best == null || best.length > SCREENSHOT_MAX_JPEG_BYTES) {
                 return err("画像を上限サイズ（42KB）に収められませんでした");
