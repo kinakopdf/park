@@ -874,29 +874,49 @@ public abstract class BaseTabActivity extends Activity {
     public final class ParkDownloadBridge {
         @android.webkit.JavascriptInterface
         public void save(final String name, final String mime, final String base64) {
-            runOnUiThread(new Runnable() {
+            // Only the muse.ai page itself may save attachments; the
+            // bridge is visible to every frame in this WebView.
+            final String pageUrl = museWebView != null ? museWebView.getUrl() : null;
+            String host = pageUrl != null ? Uri.parse(pageUrl).getHost() : null;
+            if (host == null || !(host.equals("muse.ai")
+                    || host.endsWith(".muse.ai"))) {
+                return;
+            }
+            if (base64 == null || base64.length() > 34_000_000) { // ~25MB
+                error("ファイルが大きすぎます");
+                return;
+            }
+            new Thread(new Runnable() {
                 @Override
                 public void run() {
                     try {
                         byte[] bytes = android.util.Base64.decode(base64,
                                 android.util.Base64.DEFAULT);
+                        if (bytes.length > 25_000_000) {
+                            error("ファイルが大きすぎます");
+                            return;
+                        }
                         String safeName = name == null ? "download"
                                 : name.replaceAll("[\\\\/:*?\"<>|]", "_");
                         if (safeName.isEmpty()) safeName = "download";
-                        Uri saved = saveToDownloads(safeName,
+                        final Uri saved = saveToDownloads(safeName,
                                 mime == null || mime.isEmpty()
                                         ? "application/octet-stream" : mime, bytes);
-                        Toast.makeText(BaseTabActivity.this,
-                                saved != null ? "ダウンロード完了: " + safeName
-                                        : "ダウンロードに失敗しました",
-                                Toast.LENGTH_LONG).show();
-                    } catch (Exception e) {
-                        Toast.makeText(BaseTabActivity.this,
-                                "ダウンロードに失敗しました: " + e.getMessage(),
-                                Toast.LENGTH_LONG).show();
+                        final String doneName = safeName;
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                Toast.makeText(BaseTabActivity.this,
+                                        saved != null ? "ダウンロード完了: " + doneName
+                                                : "ダウンロードに失敗しました",
+                                        Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    } catch (Throwable e) {
+                        error(e.getMessage());
                     }
                 }
-            });
+            }).start();
         }
 
         @android.webkit.JavascriptInterface
@@ -1323,6 +1343,8 @@ public abstract class BaseTabActivity extends Activity {
         final EditText inputToken = new EditText(this);
         inputToken.setSingleLine(true);
         inputToken.setHint("合言葉 / トークン（必須）");
+        inputToken.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
         inputToken.setText(current.token);
         box.addView(inputToken);
 

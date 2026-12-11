@@ -8,3 +8,4 @@ bridge/.house_bridge_config.json
 bridge/.house_config.json
 bridge/.house_state.json
 bridge/.house_last_read_tab*.json
+bridge/.bridge_token

@@ -240,6 +240,37 @@ public final class BrowserBridgeClient {
         }
     }
 
+    /** Long commands (recipes up to 150s) must not look stalled to the
+     *  keep-alive watchdog: refresh the poll heartbeat while executing. */
+    private JSONObject executeWithHeartbeat(TabWebViewHolder holder,
+                                            final BridgeConfig cfg,
+                                            final JSONObject cmd) {
+        final java.util.concurrent.atomic.AtomicBoolean done =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        Thread beat = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!done.get()) {
+                    lastPollAtMs = System.currentTimeMillis();
+                    try {
+                        Thread.sleep(10_000L);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+            }
+        });
+        beat.setDaemon(true);
+        beat.start();
+        try {
+            return BrowserAutomationEngine.execute(holder, freshConfig(cfg), cmd);
+        } finally {
+            done.set(true);
+            beat.interrupt();
+            lastPollAtMs = System.currentTimeMillis();
+        }
+    }
+
     private void relayPollLoop(BridgeConfig cfg) {
         String chan;
         try {
@@ -368,7 +399,7 @@ public final class BrowserBridgeClient {
             statusMessage = "実行中: " + action;
 
             TabWebViewHolder holder = TabWebViewHolder.getOrCreate(appContext, tabIndex);
-            JSONObject result = BrowserAutomationEngine.execute(holder, freshConfig(cfg), cmd);
+            JSONObject result = executeWithHeartbeat(holder, cfg, cmd);
 
             // Finishing a command is activity too: the fast window runs from
             // here, and the CLI is told how long it lasts (epoch seconds).
@@ -671,7 +702,7 @@ public final class BrowserBridgeClient {
             statusMessage = "実行中: " + action;
 
             TabWebViewHolder holder = TabWebViewHolder.getOrCreate(appContext, tabIndex);
-            JSONObject result = BrowserAutomationEngine.execute(holder, freshConfig(cfg), cmd);
+            JSONObject result = executeWithHeartbeat(holder, cfg, cmd);
 
             String encryptedResult = encryptResultFittingNtfy(cfg.token, cmdId, result);
             boolean sent = publishNtfyWithRetry(resTopic, encryptedResult);
@@ -782,7 +813,7 @@ public final class BrowserBridgeClient {
                     statusMessage = "実行中: " + action;
 
                     TabWebViewHolder holder = TabWebViewHolder.getOrCreate(appContext, tabIndex);
-                    JSONObject result = BrowserAutomationEngine.execute(holder, freshConfig(cfg), cmd);
+                    JSONObject result = executeWithHeartbeat(holder, cfg, cmd);
                     String postErr = postCustomResultWithRetry(cfg, cmdId, result);
                     statusMessage = postErr == null
                             ? ("待機中（最終実行: " + action + "）")

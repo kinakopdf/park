@@ -115,7 +115,7 @@ public final class BrowserAutomationEngine {
             + "  return JSON.stringify({ok:false, disabled:true, elementText:lbl,"
             + "    error:'要素が無効化（disabled）されているためクリックできません'});"
             + "}"
-            + "var danger=/(購入|注文確定|決済|支払|送信|削除|退会|解約|purchase|checkout|place order|buy now|delete account)/i;"
+            + "var danger=/(購入|注文を確定|注文確定|今すぐ買う|決済|支払|送信|削除|退会|解約|申し込|確定する|purchase|checkout|place your order|place order|buy now|pay now|delete account)/i;"
             + "if(!confirm && danger.test(lbl)){"
             + "  return JSON.stringify({ok:false, needsConfirmation:true, elementText:lbl, "
             + "    error:'危険操作ガードにより停止しました。実行するには --confirm (confirm=true) を指定してください'});"
@@ -195,7 +195,7 @@ public final class BrowserAutomationEngine {
             + "el.dispatchEvent(new Event('change',{bubbles:true}));"
             + "if(doSubmit){"
             + "  if(!confirm){ return JSON.stringify({ok:false, needsConfirmation:true, error:'フォーム送信には confirm=true が必要です'}); }"
-            + "  if(el.form){ el.form.submit(); } else { el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,bubbles:true})); }"
+            + "  if(el.form){ (el.form.requestSubmit?el.form.requestSubmit():el.form.submit()); } else { el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,bubbles:true})); }"
             + "}"
             + "return JSON.stringify({ok:true, url:location.href});";
 
@@ -357,7 +357,7 @@ public final class BrowserAutomationEngine {
                 + "el.dispatchEvent(new Event('change',{bubbles:true}));"
                 + "el.blur();"
                 + (submit
-                        ? "if(el.form){ el.form.submit(); }"
+                        ? "if(el.form){ (el.form.requestSubmit?el.form.requestSubmit():el.form.submit()); }"
                           + "else { el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,bubbles:true})); }"
                         : "")
                 + "return JSON.stringify({ok:true, human:true, url:location.href});})()");
