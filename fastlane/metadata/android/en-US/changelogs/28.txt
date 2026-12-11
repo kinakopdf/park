@@ -1,0 +1,1 @@
+v3.0.9 - Android 16 polish: stealth browser insets and back gesture, human-mode touch bounds guard.
