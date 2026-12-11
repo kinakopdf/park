@@ -1,0 +1,1 @@
+v3.0.7 - Small fixes: scrollable bridge settings dialog, guaranteed screenshot bitmap release, tolerant domain-allowlist input (URL form, full-width commas).
