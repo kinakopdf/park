@@ -933,6 +933,7 @@ public abstract class BaseTabActivity extends Activity {
         final int ID_ADBLOCK = 9;
         final int ID_HUMAN = 10;
         final int ID_CHAT_BG = 12;
+        final int ID_STEALTH = 11;
 
         popup.getMenu().add(0, ID_RELOAD, 0, "再読込");
         popup.getMenu().add(0, ID_BRIDGE, 1, "自動操作ブリッジ設定（Muse VM連携）");
@@ -953,6 +954,7 @@ public abstract class BaseTabActivity extends Activity {
         popup.getMenu().add(0, ID_AUDIT, 7, "操作履歴（監査ログ）");
         popup.getMenu().add(0, ID_RENAME, 8, "このタブの名前を変更");
         popup.getMenu().add(0, ID_CHAT_BG, 10, "チャット背景の設定");
+        popup.getMenu().add(0, ID_STEALTH, 11, "忍ブラウザ（Muse操作可）を開く");
 
         popup.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
             @Override
@@ -1019,6 +1021,13 @@ public abstract class BaseTabActivity extends Activity {
                     case ID_AUDIT:
                         showAuditLogDialog();
                         return true;
+                    case ID_STEALTH: {
+                        Intent stealth = new Intent(BaseTabActivity.this,
+                                StealthBrowserActivity.class);
+                        stealth.putExtra(StealthBrowserActivity.EXTRA_TAB, tabIndex());
+                        startActivity(stealth);
+                        return true;
+                    }
                     case ID_CHAT_BG:
                         showChatBgDialog();
                         return true;
@@ -1435,8 +1444,9 @@ public abstract class BaseTabActivity extends Activity {
     /**
      * muse.ai keeps focus in the composer after sending, so the keyboard
      * stays open (same in Chrome). When a send clears the composer, blur
-     * it so the keyboard closes. Harmless if the page structure changes:
-     * it only blurs when the composer text actually became empty.
+     * it so the keyboard closes. Enter inserts a newline instead of
+     * sending (send via the button only), since phone keyboards have no
+     * Shift+Enter. Harmless if the page structure changes.
      */
     private void injectKeyboardCloseHelper(WebView view, String url) {
         if (view == null || url == null) return;
@@ -1469,10 +1479,17 @@ public abstract class BaseTabActivity extends Activity {
                 + "  if(el && textOf(el).trim()!=='') maybeBlur(el);"
                 + "}, true);"
                 + "document.addEventListener('keydown', function(e){"
-                + "  if(e.key!=='Enter' || e.shiftKey) return;"
+                + "  if(e.key!=='Enter' || e.shiftKey || e.isComposing) return;"
                 + "  var el=composer();"
-                + "  if(el && document.activeElement===el && textOf(el).trim()!=='')"
-                + "    maybeBlur(el);"
+                + "  if(!el || document.activeElement!==el) return;"
+                + "  e.preventDefault(); e.stopPropagation();"
+                + "  if(el.tagName==='TEXTAREA'){"
+                + "    var st=el.selectionStart, en=el.selectionEnd;"
+                + "    el.setRangeText('\\n', st, en, 'end');"
+                + "    el.dispatchEvent(new Event('input',{bubbles:true}));"
+                + "  } else {"
+                + "    document.execCommand('insertText', false, '\\n');"
+                + "  }"
                 + "}, true);"
                 + "})()";
         try {

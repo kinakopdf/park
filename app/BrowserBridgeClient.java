@@ -42,6 +42,10 @@ public final class BrowserBridgeClient {
 
     private final Context appContext;
     private final int tabIndex;
+    /** Tab whose BridgeConfig (passphrase/URLs) this client uses. */
+    private final int configTabIndex;
+    /** Stealth browser: separate relay room derived from the same passphrase. */
+    private final boolean stealth;
 
     /** Recently processed GAS command IDs (insertion-ordered) for replay/dup protection. */
     private final java.util.LinkedHashSet<String> processedGasCmdIds =
@@ -70,8 +74,15 @@ public final class BrowserBridgeClient {
     private volatile HttpURLConnection activeConn;
 
     public BrowserBridgeClient(Context context, int tabIndex) {
+        this(context, tabIndex, tabIndex, false);
+    }
+
+    public BrowserBridgeClient(Context context, int tabIndex,
+                               int configTabIndex, boolean stealth) {
         this.appContext = context.getApplicationContext();
         this.tabIndex = tabIndex;
+        this.configTabIndex = configTabIndex;
+        this.stealth = stealth;
     }
 
     public String getStatusMessage() {
@@ -128,7 +139,7 @@ public final class BrowserBridgeClient {
      */
     private BridgeConfig freshConfig(BridgeConfig loopCfg) {
         try {
-            BridgeConfig fresh = BridgeConfig.load(appContext, tabIndex);
+            BridgeConfig fresh = BridgeConfig.load(appContext, configTabIndex);
             return new BridgeConfig(loopCfg.enabled, loopCfg.relayUrl, loopCfg.token,
                     fresh.allowEval, loopCfg.gasUrl, loopCfg.workersUrl,
                     fresh.uaCompat, fresh.allowedDomains, fresh.adBlock,
@@ -140,7 +151,15 @@ public final class BrowserBridgeClient {
 
     public synchronized void startOrReload() {
         stopThreads();
-        final BridgeConfig cfg = BridgeConfig.load(appContext, tabIndex);
+        BridgeConfig loaded = BridgeConfig.load(appContext, configTabIndex);
+        // Stealth runs only while the user has it open, so the tab's
+        // bridge on/off switch does not gate it.
+        final BridgeConfig cfg = stealth && !loaded.enabled
+                ? new BridgeConfig(true, loaded.relayUrl, loaded.token,
+                        loaded.allowEval, loaded.gasUrl, loaded.workersUrl,
+                        loaded.uaCompat, loaded.allowedDomains, loaded.adBlock,
+                        loaded.humanMode)
+                : loaded;
         if (!cfg.isReady()) {
             statusMessage = cfg.enabled ? "設定不足（合言葉と中継 URL を確認してください）" : "OFF";
             return;
@@ -224,7 +243,8 @@ public final class BrowserBridgeClient {
     private void relayPollLoop(BridgeConfig cfg) {
         String chan;
         try {
-            chan = BridgeCrypto.deriveTopic(cfg.token, "gas", 0);
+            chan = BridgeCrypto.deriveTopic(cfg.token,
+                    stealth ? "gas-stealth" : "gas", 0);
         } catch (Exception e) {
             statusMessage = "暗号初期化エラー: " + e.getMessage();
             return;

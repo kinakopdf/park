@@ -345,8 +345,11 @@ def gas_post_json(url: str, payload: dict, timeout: float = 20.0) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+STEALTH_MODE = False
+
+
 def send_via_gas(gas_url: str, secret: str, tab: int, cmd: dict, timeout: float, cmd_id: str = "") -> dict:
-    chan = derive_topic(secret, "gas", 0)
+    chan = derive_topic(secret, "gas-stealth" if STEALTH_MODE else "gas", 0)
     cmd_id = cmd_id or uuid.uuid4().hex[:12]
     cmd = dict(cmd)
     cmd["id"] = cmd_id
@@ -408,7 +411,7 @@ def send_via_gas(gas_url: str, secret: str, tab: int, cmd: dict, timeout: float,
 
 
 def gas_status(gas_url: str, secret: str) -> dict:
-    chan = derive_topic(secret, "gas", 0)
+    chan = derive_topic(secret, "gas-stealth" if STEALTH_MODE else "gas", 0)
     try:
         return gas_get_json(f"{gas_url}?op=status&chan={urllib.parse.quote(chan)}", timeout=15.0)
     except Exception as e:
@@ -573,6 +576,9 @@ def main():
     p.add_argument("--ntfy-base", default=os.environ.get("HOUSE_NTFY_BASE", DEFAULT_NTFY_BASE))
     p.add_argument("--secret", "--token", dest="secret", default="")
     p.add_argument("--tab", type=int, default=1, choices=[1, 2, 3])
+    p.add_argument("--stealth", action="store_true",
+                   help="operate the stealth browser (忍ブラウザ) opened from "
+                        "this tab; same passphrase, separate relay room")
     p.add_argument("--timeout", type=float, default=30.0)
     p.add_argument("--force-gas", action="store_true", help=argparse.SUPPRESS)
 
@@ -655,6 +661,8 @@ def main():
     p_recipe.add_argument("file", help='Recipe JSON: {"steps":[{...}, ...], "stopOnError": true} or a bare steps array')
 
     args = p.parse_args()
+    global STEALTH_MODE
+    STEALTH_MODE = bool(getattr(args, "stealth", False))
     saved = load_saved_config()
 
     if args.cmd == "init":
