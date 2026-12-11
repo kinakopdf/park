@@ -1382,6 +1382,11 @@ public abstract class BaseTabActivity extends Activity {
         if (museWebView == null) return;
         String js;
         if (active) {
+            // muse.ai paints its background on inner containers, not just
+            // html/body, so also clear any element that covers most of
+            // the viewport and has an opaque background. Small elements
+            // (bubbles, buttons, inputs) keep their colors. A throttled
+            // MutationObserver re-applies after SPA re-renders.
             js = "(function(){"
                     + "var id='park-chat-bg';"
                     + "var el=document.getElementById(id);"
@@ -1389,10 +1394,43 @@ public abstract class BaseTabActivity extends Activity {
                     + "(document.head||document.documentElement).appendChild(el);}"
                     + "el.textContent='html,body,#__next,#root,main"
                     + "{background:transparent !important;}';"
+                    + "function clearBig(){"
+                    + "  var vw=window.innerWidth, vh=window.innerHeight;"
+                    + "  var nodes=document.querySelectorAll('div,section,main,header,aside,nav');"
+                    + "  for(var i=0;i<nodes.length;i++){"
+                    + "    var n=nodes[i];"
+                    + "    var r=n.getBoundingClientRect();"
+                    + "    if(r.width<vw*0.7 || r.height<vh*0.5) continue;"
+                    + "    var bg=getComputedStyle(n).backgroundColor;"
+                    + "    if(bg && bg!=='transparent' && bg!=='rgba(0, 0, 0, 0)'){"
+                    + "      n.style.setProperty('background-color','transparent','important');"
+                    + "      n.setAttribute('data-park-bg-cleared','1');"
+                    + "    }"
+                    + "  }"
+                    + "}"
+                    + "clearBig();"
+                    + "if(!window.__parkBgObserver){"
+                    + "  var pending=false;"
+                    + "  window.__parkBgObserver=new MutationObserver(function(){"
+                    + "    if(pending) return; pending=true;"
+                    + "    setTimeout(function(){pending=false;clearBig();},400);"
+                    + "  });"
+                    + "  window.__parkBgObserver.observe(document.documentElement,"
+                    + "    {childList:true,subtree:true});"
+                    + "}"
                     + "})()";
         } else {
-            js = "(function(){var el=document.getElementById('park-chat-bg');"
-                    + "if(el)el.remove();})()";
+            js = "(function(){"
+                    + "var el=document.getElementById('park-chat-bg');"
+                    + "if(el)el.remove();"
+                    + "if(window.__parkBgObserver){window.__parkBgObserver.disconnect();"
+                    + "window.__parkBgObserver=null;}"
+                    + "var cleared=document.querySelectorAll('[data-park-bg-cleared]');"
+                    + "for(var i=0;i<cleared.length;i++){"
+                    + "  cleared[i].style.removeProperty('background-color');"
+                    + "  cleared[i].removeAttribute('data-park-bg-cleared');"
+                    + "}"
+                    + "})()";
         }
         try {
             museWebView.evaluateJavascript(js, null);
