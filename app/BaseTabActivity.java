@@ -907,6 +907,34 @@ public abstract class BaseTabActivity extends Activity {
         private final java.util.concurrent.atomic.AtomicBoolean
                 downloadInFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
 
+        private String sanitizeName(String name) {
+            if (name == null) return "download";
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < name.length() && sb.length() < 100; i++) {
+                char c = name.charAt(i);
+                int type = Character.getType(c);
+                if (type == Character.CONTROL || type == Character.FORMAT) continue;
+                if ("\\/:*?\"<>|".indexOf(c) >= 0) sb.append('_');
+                else sb.append(c);
+            }
+            String out = sb.toString().trim();
+            while (out.startsWith(".")) out = out.substring(1);
+            return out.isEmpty() ? "download" : out;
+        }
+
+        private String safeMime(String mime) {
+            if (mime == null) return "application/octet-stream";
+            String m = mime.trim().toLowerCase(java.util.Locale.US);
+            String[] ok = {"image/", "audio/", "video/", "text/plain",
+                    "text/csv", "text/markdown", "application/pdf",
+                    "application/json", "application/zip",
+                    "application/octet-stream"};
+            for (String prefix : ok) {
+                if (m.startsWith(prefix)) return m;
+            }
+            return "application/octet-stream";
+        }
+
         @android.webkit.JavascriptInterface
         public void save(final String name, final String mime, final String base64) {
             // Only the muse.ai page itself may save attachments; the
@@ -945,18 +973,27 @@ public abstract class BaseTabActivity extends Activity {
             }
             // The bridge is visible to every frame, so a save always
             // needs the user's confirmation on screen.
-            final String displayName = name == null ? "download" : name;
+            final String displayName = sanitizeName(name);
+            final String displayMime = safeMime(mime);
+            final long approxBytes = base64.length() * 3L / 4L;
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
+                    if (isFinishing() || isDestroyed()) {
+                        downloadInFlight.set(false);
+                        return;
+                    }
+                    try {
                     new android.app.AlertDialog.Builder(BaseTabActivity.this)
                             .setTitle("ダウンロードしますか？")
-                            .setMessage(displayName)
+                            .setMessage(displayName + "\n"
+                                    + displayMime + " / 約"
+                                    + Math.max(1, approxBytes / 1024) + " KB")
                             .setPositiveButton("保存",
                                     new android.content.DialogInterface.OnClickListener() {
                                         @Override
                                         public void onClick(android.content.DialogInterface d, int w) {
-                                            startSave(name, mime, base64);
+                                            startSave(displayName, displayMime, base64);
                                         }
                                     })
                             .setNegativeButton("キャンセル",
@@ -974,6 +1011,9 @@ public abstract class BaseTabActivity extends Activity {
                                         }
                                     })
                             .show();
+                    } catch (Throwable e) {
+                        downloadInFlight.set(false);
+                    }
                 }
             });
         }
@@ -990,12 +1030,9 @@ public abstract class BaseTabActivity extends Activity {
                             error("ファイルが大きすぎます");
                             return;
                         }
-                        String safeName = name == null ? "download"
-                                : name.replaceAll("[\\\\/:*?\"<>|]", "_");
-                        if (safeName.isEmpty()) safeName = "download";
+                        String safeName = sanitizeName(name);
                         final Uri saved = saveToDownloads(safeName,
-                                mime == null || mime.isEmpty()
-                                        ? "application/octet-stream" : mime, bytes);
+                                safeMime(mime), bytes);
                         final String doneName = safeName;
                         runOnUiThread(new Runnable() {
                             @Override
@@ -1883,109 +1920,6 @@ public abstract class BaseTabActivity extends Activity {
         }
     }
 
-    /** Temporary diagnostics: layout/color info only, no page text. */
-    private void copyChatBgDiagnostics(final String mode) {
-        if (museWebView == null) return;
-        String js = "(function(){"
-                + "function info(n){"
-                + "  var cs=getComputedStyle(n);"
-                + "  var r=n.getBoundingClientRect();"
-                + "  var bgImg=cs.backgroundImage||'none';"
-                + "  var kind=bgImg==='none'?'none'"
-                + "    :(bgImg.indexOf('gradient')>=0?'gradient':'url(...)');"
-                + "  return n.tagName"
-                + "    +(n.id?'#'+n.id:'')"
-                + "    +' role='+(n.getAttribute('role')||'-')"
-                + "    +' class='+String(n.className).slice(0,60)"
-                + "    +' rect=('+Math.round(r.x)+','+Math.round(r.y)+','"
-                + "      +Math.round(r.width)+'x'+Math.round(r.height)+')'"
-                + "    +' bg='+cs.backgroundColor"
-                + "    +' bgImg='+kind"
-                + "    +' radius='+cs.borderTopLeftRadius"
-                + "    +' shadow='+(cs.boxShadow!=='none')"
-                + "    +' cleared='+n.hasAttribute('data-park-bg-cleared');"
-                + "}"
-                + "var vw=window.innerWidth, vh=window.innerHeight;"
-                + "var out=['vw x vh: '+vw+' x '+vh, 'mode: " + mode + "'];"
-                + "var comp=document.querySelector('textarea,[contenteditable=\"true\"]');"
-                + "var cx=vw*0.5, leftX=4;"
-                + "if(comp){var cr=comp.getBoundingClientRect();"
-                + "  cx=cr.left+cr.width*0.5; leftX=Math.max(4,cr.left+8);}"
-                + "var pts=[['A center',cx],['B left',leftX]];"
-                + "pts.forEach(function(p){"
-                + "  out.push('--- '+p[0]+' x='+Math.round(p[1])"
-                + "    +' y='+Math.round(vh*0.45));"
-                + "  document.elementsFromPoint(p[1],vh*0.45)"
-                + "    .forEach(function(n){out.push(info(n));});"
-                + "});"
-                + "var imgs=[].filter.call(document.querySelectorAll('img'),"
-                + "  function(i){var r=i.getBoundingClientRect();"
-                + "    return r.width>=40&&r.height>=40;}).slice(0,2);"
-                + "imgs.forEach(function(img,idx){"
-                + "  out.push('--- img'+idx+' and parents');"
-                + "  var n=img;"
-                + "  for(var d=0;d<4&&n;d++){out.push(info(n));n=n.parentElement;}"
-                + "});"
-                + "out.push('--- bubble imgs');"
-                + "document.querySelectorAll('.hatch-chat-groupable-bubble img')"
-                + "  .forEach(function(img){"
-                + "    var r=img.getBoundingClientRect();"
-                + "    if(r.bottom<0||r.top>vh) return;"
-                + "    var cs=getComputedStyle(img);"
-                + "    out.push(info(img)+' opacity='+cs.opacity"
-                + "      +' visibility='+cs.visibility+' display='+cs.display"
-                + "      +' natural='+img.naturalWidth+'x'+img.naturalHeight"
-                + "      +' complete='+img.complete);"
-                + "    var n=img.parentElement;"
-                + "    for(var d=0;d<3&&n;d++){"
-                + "      var pcs=getComputedStyle(n);"
-                + "      out.push('  parent '+info(n)+' opacity='+pcs.opacity"
-                + "        +' overflow='+pcs.overflow);"
-                + "      n=n.parentElement;"
-                + "    }"
-                + "  });"
-                + "out.push('--- css vars');"
-                + "var seen={}, count=0;"
-                + "try{"
-                + "  for(var si=0;si<document.styleSheets.length&&count<25;si++){"
-                + "    var rules;"
-                + "    try{rules=document.styleSheets[si].cssRules;}catch(e){continue;}"
-                + "    if(!rules) continue;"
-                + "    for(var ri=0;ri<rules.length&&count<25;ri++){"
-                + "      var st=rules[ri].style; if(!st) continue;"
-                + "      for(var pi=0;pi<st.length&&count<25;pi++){"
-                + "        var name=st[pi];"
-                + "        if(name.indexOf('--')!==0||seen[name]) continue;"
-                + "        if(!/bg|background|surface|canvas/i.test(name)) continue;"
-                + "        seen[name]=1; count++;"
-                + "        out.push(name+': '+st.getPropertyValue(name));"
-                + "      }"
-                + "    }"
-                + "  }"
-                + "}catch(e){out.push('css vars error: '+e);}"
-                + "return out.join('\\n');"
-                + "})()";
-        museWebView.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
-            @Override
-            public void onReceiveValue(String value) {
-                String text = value;
-                try {
-                    text = new org.json.JSONArray("[" + value + "]").getString(0);
-                } catch (Exception ignored) {
-                }
-                android.content.ClipboardManager cm =
-                        (android.content.ClipboardManager) getSystemService(
-                                Context.CLIPBOARD_SERVICE);
-                if (cm != null) {
-                    cm.setPrimaryClip(android.content.ClipData.newPlainText(
-                            "park-bg-diagnostics", text));
-                }
-                Toast.makeText(BaseTabActivity.this,
-                        "背景診断をコピーしました", Toast.LENGTH_LONG).show();
-            }
-        });
-    }
-
     private void showChatBgDialog() {
         final ChatBgConfig cur = ChatBgConfig.load(this, tabIndex());
         final String[] pendingMode = {cur.mode};
@@ -2142,16 +2076,6 @@ public abstract class BaseTabActivity extends Activity {
             @Override public void onStopTrackingTouch(SeekBar seekBar) {}
         });
         form.addView(alphaBar);
-
-        Button diagButton = new Button(this);
-        diagButton.setText("背景診断をコピー");
-        diagButton.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                copyChatBgDiagnostics(cur.mode);
-            }
-        });
-        form.addView(diagButton);
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(form);

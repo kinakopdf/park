@@ -73,7 +73,11 @@ public final class BrowserBridgeClient {
     private volatile String lastOperationSummary;
     private volatile Runnable operationListener;
     private Thread workerThread;
-    private volatile HttpURLConnection activeConn;
+    private final java.util.concurrent.atomic.AtomicReference<HttpURLConnection>
+            activeConn = new java.util.concurrent.atomic.AtomicReference<>();
+    /** Serializes command execution across generations/channels. */
+    private final java.util.concurrent.Semaphore execLock =
+            new java.util.concurrent.Semaphore(1);
 
     public BrowserBridgeClient(Context context, int tabIndex) {
         this(context, tabIndex, tabIndex, false);
@@ -202,13 +206,12 @@ public final class BrowserBridgeClient {
     private synchronized void stopThreads() {
         running = false;
         generation.incrementAndGet();
-        HttpURLConnection c = activeConn;
+        HttpURLConnection c = activeConn.getAndSet(null);
         if (c != null) {
             try {
                 c.disconnect();
             } catch (Exception ignored) {
             }
-            activeConn = null;
         }
         if (workerThread != null) {
             workerThread.interrupt();
@@ -251,11 +254,12 @@ public final class BrowserBridgeClient {
                                             final JSONObject cmd) {
         final java.util.concurrent.atomic.AtomicBoolean done =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
+        final long execGen = generation.get();
         Thread beat = new Thread(new Runnable() {
             @Override
             public void run() {
                 long beatStart = System.currentTimeMillis();
-                while (!done.get()
+                while (!done.get() && generation.get() == execGen
                         && System.currentTimeMillis() - beatStart < 180_000L) {
                     lastPollAtMs = System.currentTimeMillis();
                     try {
@@ -268,12 +272,27 @@ public final class BrowserBridgeClient {
         });
         beat.setDaemon(true);
         beat.start();
+        boolean acquired = false;
         try {
+            execLock.acquire();
+            acquired = true;
             return BrowserAutomationEngine.execute(holder, freshConfig(cfg), cmd);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            JSONObject err = new JSONObject();
+            try {
+                err.put("ok", false);
+                err.put("error", "interrupted while waiting to execute");
+            } catch (Exception ignored) {
+            }
+            return err;
         } finally {
+            if (acquired) execLock.release();
             done.set(true);
             beat.interrupt();
-            lastPollAtMs = System.currentTimeMillis();
+            if (generation.get() == execGen) {
+                lastPollAtMs = System.currentTimeMillis();
+            }
         }
     }
 
@@ -370,7 +389,7 @@ public final class BrowserBridgeClient {
             JSONObject cmd = new JSONObject(jsonStr);
             long ts = cmd.optLong("ts", 0L);
             long now = System.currentTimeMillis() / 1000L;
-            if (ts > 0 && Math.abs(now - ts) > 300L) {
+            if (ts <= 0 || Math.abs(now - ts) > 300L) {
                 return;
             }
             String cmdId = cmd.optString("id", fallbackId);
@@ -541,7 +560,7 @@ public final class BrowserBridgeClient {
             HttpURLConnection conn = null;
             try {
                 conn = (HttpURLConnection) new URL(current).openConnection();
-                activeConn = conn;
+                activeConn.set(conn);
                 conn.setInstanceFollowRedirects(false);
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(connectMs);
@@ -566,7 +585,7 @@ public final class BrowserBridgeClient {
                 return readAll(conn.getInputStream());
             } finally {
                 if (conn != null) conn.disconnect();
-                activeConn = null;
+                activeConn.compareAndSet(conn, null);
             }
         }
         throw new Exception("Too many redirects");
@@ -580,7 +599,7 @@ public final class BrowserBridgeClient {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
-            activeConn = conn;
+            activeConn.set(conn);
             conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
@@ -595,7 +614,7 @@ public final class BrowserBridgeClient {
             if (code == 301 || code == 302 || code == 303) {
                 String loc = conn.getHeaderField("Location");
                 conn.disconnect();
-                activeConn = null;
+                activeConn.compareAndSet(conn, null);
                 if (loc == null || loc.isEmpty()) {
                     return "{\"ok\":true}";
                 }
@@ -607,7 +626,7 @@ public final class BrowserBridgeClient {
             return readAll(conn.getInputStream());
         } finally {
             if (conn != null) conn.disconnect();
-            activeConn = null;
+            activeConn.compareAndSet(conn, null);
         }
     }
 
@@ -647,7 +666,7 @@ public final class BrowserBridgeClient {
                 String streamUrl = BridgeConfig.DEFAULT_NTFY_BASE + "/" + cmdTopic + "/json"
                         + (lastMsgId != null ? ("?since=" + lastMsgId) : "");
                 conn = (HttpURLConnection) new URL(streamUrl).openConnection();
-                activeConn = conn;
+                activeConn.set(conn);
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(15_000);
                 conn.setReadTimeout(75_000);
@@ -687,7 +706,7 @@ public final class BrowserBridgeClient {
                 if (conn != null) {
                     try { conn.disconnect(); } catch (Exception ignored) {}
                 }
-                activeConn = null;
+                activeConn.compareAndSet(conn, null);
             }
             if (!running) break;
             sleepInterruptible(backoffMs);
@@ -701,9 +720,24 @@ public final class BrowserBridgeClient {
             JSONObject cmd = new JSONObject(jsonStr);
             long ts = cmd.optLong("ts", 0L);
             long now = System.currentTimeMillis() / 1000L;
-            if (ts > 0 && Math.abs(now - ts) > 180L) return;
+            if (ts <= 0 || Math.abs(now - ts) > 180L) return;
 
             String cmdId = cmd.optString("id", "");
+            if (!cmdId.isEmpty()) {
+                boolean duplicate;
+                synchronized (processedGasCmdIds) {
+                    duplicate = processedGasCmdIds.contains(cmdId);
+                    if (!duplicate) {
+                        processedGasCmdIds.add(cmdId);
+                        while (processedGasCmdIds.size() > MAX_PROCESSED_CMD_IDS) {
+                            java.util.Iterator<String> it = processedGasCmdIds.iterator();
+                            it.next();
+                            it.remove();
+                        }
+                    }
+                }
+                if (duplicate) return; // replay: never re-execute
+            }
             String action = cmd.optString("action", "");
             statusMessage = "実行中: " + action;
 
@@ -789,10 +823,11 @@ public final class BrowserBridgeClient {
         long backoffMs = 2000L;
         while (running && generation.get() == gen && !Thread.currentThread().isInterrupted()) {
             lastPollAtMs = System.currentTimeMillis();
+            HttpURLConnection conn = null;
             try {
                 String pollUrl = cfg.relayUrl + "/poll?tab=" + tabIndex + "&timeout=25";
-                HttpURLConnection conn = (HttpURLConnection) new URL(pollUrl).openConnection();
-                activeConn = conn;
+                conn = (HttpURLConnection) new URL(pollUrl).openConnection();
+                activeConn.set(conn);
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(10_000);
                 conn.setReadTimeout(35_000);
@@ -804,16 +839,21 @@ public final class BrowserBridgeClient {
                     statusMessage = "待機中（接続OK）";
                     backoffMs = 2000L;
                     conn.disconnect();
-                    activeConn = null;
+                    activeConn.compareAndSet(conn, null);
                     continue;
                 }
                 if (code == 200) {
                     String body = readAll(conn.getInputStream());
                     conn.disconnect();
-                    activeConn = null;
+                    activeConn.compareAndSet(conn, null);
                     backoffMs = 2000L;
 
                     JSONObject cmd = new JSONObject(body);
+                    long cmdTs = cmd.optLong("ts", 0L);
+                    long nowSec = System.currentTimeMillis() / 1000L;
+                    if (cmdTs <= 0 || Math.abs(nowSec - cmdTs) > 300L) {
+                        continue;
+                    }
                     String cmdId = cmd.optString("id", "");
                     String action = cmd.optString("action", "");
                     statusMessage = "実行中: " + action;
@@ -832,12 +872,12 @@ public final class BrowserBridgeClient {
                         ? ("認証エラー (" + code + ")")
                         : ("中継サーバー応答エラー (" + code + ")");
                 conn.disconnect();
-                activeConn = null;
+                activeConn.compareAndSet(conn, null);
             } catch (Exception e) {
                 if (!running) break;
                 statusMessage = "再接続待機中 (" + e.getClass().getSimpleName() + ")";
             } finally {
-                activeConn = null;
+                activeConn.compareAndSet(conn, null);
             }
             sleepInterruptible(backoffMs);
             backoffMs = Math.min(15_000L, backoffMs * 2L);

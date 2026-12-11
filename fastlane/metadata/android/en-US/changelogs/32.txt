@@ -1,0 +1,1 @@
+Fixed wallpaper clearing message bubbles. Re-audit fixes: replay protection, serialized execution, stronger download confirmation.

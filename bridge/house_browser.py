@@ -222,7 +222,8 @@ def _neutralize_markers(value):
     if isinstance(value, list):
         return [_neutralize_markers(v) for v in value]
     if isinstance(value, dict):
-        return {k: _neutralize_markers(v) for k, v in value.items()}
+        return {_neutralize_markers(k): _neutralize_markers(v)
+                for k, v in value.items()}
     return value
 
 
