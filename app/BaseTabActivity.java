@@ -1882,6 +1882,91 @@ public abstract class BaseTabActivity extends Activity {
         }
     }
 
+    /** Temporary diagnostics: layout/color info only, no page text. */
+    private void copyChatBgDiagnostics(final String mode) {
+        if (museWebView == null) return;
+        String js = "(function(){"
+                + "function info(n){"
+                + "  var cs=getComputedStyle(n);"
+                + "  var r=n.getBoundingClientRect();"
+                + "  var bgImg=cs.backgroundImage||'none';"
+                + "  var kind=bgImg==='none'?'none'"
+                + "    :(bgImg.indexOf('gradient')>=0?'gradient':'url(...)');"
+                + "  return n.tagName"
+                + "    +(n.id?'#'+n.id:'')"
+                + "    +' role='+(n.getAttribute('role')||'-')"
+                + "    +' class='+String(n.className).slice(0,60)"
+                + "    +' rect=('+Math.round(r.x)+','+Math.round(r.y)+','"
+                + "      +Math.round(r.width)+'x'+Math.round(r.height)+')'"
+                + "    +' bg='+cs.backgroundColor"
+                + "    +' bgImg='+kind"
+                + "    +' radius='+cs.borderTopLeftRadius"
+                + "    +' shadow='+(cs.boxShadow!=='none')"
+                + "    +' cleared='+n.hasAttribute('data-park-bg-cleared');"
+                + "}"
+                + "var vw=window.innerWidth, vh=window.innerHeight;"
+                + "var out=['vw x vh: '+vw+' x '+vh, 'mode: " + mode + "'];"
+                + "var comp=document.querySelector('textarea,[contenteditable=\"true\"]');"
+                + "var cx=vw*0.5, leftX=4;"
+                + "if(comp){var cr=comp.getBoundingClientRect();"
+                + "  cx=cr.left+cr.width*0.5; leftX=Math.max(4,cr.left+8);}"
+                + "var pts=[['A center',cx],['B left',leftX]];"
+                + "pts.forEach(function(p){"
+                + "  out.push('--- '+p[0]+' x='+Math.round(p[1])"
+                + "    +' y='+Math.round(vh*0.45));"
+                + "  document.elementsFromPoint(p[1],vh*0.45)"
+                + "    .forEach(function(n){out.push(info(n));});"
+                + "});"
+                + "var imgs=[].filter.call(document.querySelectorAll('img'),"
+                + "  function(i){var r=i.getBoundingClientRect();"
+                + "    return r.width>=40&&r.height>=40;}).slice(0,2);"
+                + "imgs.forEach(function(img,idx){"
+                + "  out.push('--- img'+idx+' and parents');"
+                + "  var n=img;"
+                + "  for(var d=0;d<4&&n;d++){out.push(info(n));n=n.parentElement;}"
+                + "});"
+                + "out.push('--- css vars');"
+                + "var seen={}, count=0;"
+                + "try{"
+                + "  for(var si=0;si<document.styleSheets.length&&count<25;si++){"
+                + "    var rules;"
+                + "    try{rules=document.styleSheets[si].cssRules;}catch(e){continue;}"
+                + "    if(!rules) continue;"
+                + "    for(var ri=0;ri<rules.length&&count<25;ri++){"
+                + "      var st=rules[ri].style; if(!st) continue;"
+                + "      for(var pi=0;pi<st.length&&count<25;pi++){"
+                + "        var name=st[pi];"
+                + "        if(name.indexOf('--')!==0||seen[name]) continue;"
+                + "        if(!/bg|background|surface|canvas/i.test(name)) continue;"
+                + "        seen[name]=1; count++;"
+                + "        out.push(name+': '+st.getPropertyValue(name));"
+                + "      }"
+                + "    }"
+                + "  }"
+                + "}catch(e){out.push('css vars error: '+e);}"
+                + "return out.join('\\n');"
+                + "})()";
+        museWebView.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String value) {
+                String text = value;
+                try {
+                    text = new org.json.JSONArray("[" + value + "]").getString(0);
+                } catch (Exception ignored) {
+                }
+                android.content.ClipboardManager cm =
+                        (android.content.ClipboardManager) getSystemService(
+                                Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText(
+                            "park-bg-diagnostics", text));
+                }
+                Toast.makeText(BaseTabActivity.this,
+                        "背景診断をコピーしました", Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
     private void showChatBgDialog() {
         final ChatBgConfig cur = ChatBgConfig.load(this, tabIndex());
         final String[] pendingMode = {cur.mode};
@@ -2038,6 +2123,16 @@ public abstract class BaseTabActivity extends Activity {
             @Override public void onStopTrackingTouch(SeekBar seekBar) {}
         });
         form.addView(alphaBar);
+
+        Button diagButton = new Button(this);
+        diagButton.setText("背景診断をコピー");
+        diagButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                copyChatBgDiagnostics(cur.mode);
+            }
+        });
+        form.addView(diagButton);
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(form);
