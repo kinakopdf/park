@@ -577,6 +577,7 @@ public abstract class BaseTabActivity extends Activity {
                 super.onPageFinished(view, url);
                 holder.noteUrl(false, url);
                 applyChatBg(true);
+                injectKeyboardCloseHelper(view, url);
             }
 
             @Override
@@ -1395,6 +1396,55 @@ public abstract class BaseTabActivity extends Activity {
         }
         try {
             museWebView.evaluateJavascript(js, null);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * muse.ai keeps focus in the composer after sending, so the keyboard
+     * stays open (same in Chrome). When a send clears the composer, blur
+     * it so the keyboard closes. Harmless if the page structure changes:
+     * it only blurs when the composer text actually became empty.
+     */
+    private void injectKeyboardCloseHelper(WebView view, String url) {
+        if (view == null || url == null) return;
+        String host = Uri.parse(url).getHost();
+        if (host == null || !(host.equals("muse.ai") || host.endsWith(".muse.ai"))) {
+            return;
+        }
+        String js = "(function(){"
+                + "if(window.__parkKbClose) return; window.__parkKbClose=true;"
+                + "function composer(){"
+                + "  var ae=document.activeElement;"
+                + "  if(ae && (ae.tagName==='TEXTAREA' || ae.isContentEditable)) return ae;"
+                + "  return document.querySelector('textarea');"
+                + "}"
+                + "function textOf(el){"
+                + "  if(!el) return '';"
+                + "  return (el.value!==undefined ? el.value : el.innerText) || '';"
+                + "}"
+                + "function maybeBlur(el){"
+                + "  setTimeout(function(){"
+                + "    if(el && textOf(el).trim()==='' && document.activeElement===el){"
+                + "      el.blur();"
+                + "    }"
+                + "  }, 350);"
+                + "}"
+                + "document.addEventListener('click', function(e){"
+                + "  var btn=e.target && e.target.closest ? e.target.closest('button') : null;"
+                + "  if(!btn) return;"
+                + "  var el=composer();"
+                + "  if(el && textOf(el).trim()!=='') maybeBlur(el);"
+                + "}, true);"
+                + "document.addEventListener('keydown', function(e){"
+                + "  if(e.key!=='Enter' || e.shiftKey) return;"
+                + "  var el=composer();"
+                + "  if(el && document.activeElement===el && textOf(el).trim()!=='')"
+                + "    maybeBlur(el);"
+                + "}, true);"
+                + "})()";
+        try {
+            view.evaluateJavascript(js, null);
         } catch (Exception ignored) {
         }
     }
