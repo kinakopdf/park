@@ -1623,6 +1623,8 @@ public abstract class BaseTabActivity extends Activity {
                     + "    var n=nodes[i];"
                     + "    var r=n.getBoundingClientRect();"
                     + "    if(r.width<vw*0.35 || r.height<vh*0.8) continue;"
+                    + "    if(n.querySelector('img,video,canvas')"
+                    + "        && !n.querySelector('textarea,[contenteditable]')) continue;"
                     + "    var role=n.getAttribute('role');"
                     + "    if(role==='dialog'||role==='navigation'||role==='menu') continue;"
                     + "    if(n.querySelectorAll('a').length>15"
