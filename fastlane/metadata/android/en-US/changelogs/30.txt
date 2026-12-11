@@ -1,0 +1,1 @@
+Wallpaper clearing via 3-point intersection, reapplied on tab switch. Audit fixes: randomized untrusted markers, download origin check and size cap, watchdog heartbeat, wider danger-action guard.
