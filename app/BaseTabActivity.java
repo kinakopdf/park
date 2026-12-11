@@ -1478,12 +1478,14 @@ public abstract class BaseTabActivity extends Activity {
         // Fold open/close resizes the WebView; re-apply the background
         // transparency after the page settles into the new layout.
         if (museWebView != null) {
-            museWebView.postDelayed(new Runnable() {
+            Runnable reapply = new Runnable() {
                 @Override
                 public void run() {
                     if (!isFinishing() && !isDestroyed()) applyChatBg(true);
                 }
-            }, 600);
+            };
+            museWebView.postDelayed(reapply, 300);
+            museWebView.postDelayed(reapply, 1000);
         }
     }
 
@@ -1596,10 +1598,14 @@ public abstract class BaseTabActivity extends Activity {
         String js;
         if (active) {
             // muse.ai paints its background on inner containers, not just
-            // html/body, so also clear any element that covers most of
-            // the viewport and has an opaque background. Small elements
-            // (bubbles, buttons, inputs) keep their colors. A throttled
-            // MutationObserver re-applies after SPA re-renders.
+            // html/body. Clear only two families of elements so bubbles,
+            // attachment frames and the sidebar are never caught:
+            //  (1) direct ancestors of <main> and of the composer, and
+            //  (2) large containers whose background exactly matches the
+            //      page base color.
+            // Guarded elements (rounded corners, shadow, dialog/nav/menu
+            // roles, aside/nav, media elements and their single-child
+            // wrappers) are never cleared.
             js = "(function(){"
                     + "var id='park-chat-bg';"
                     + "var el=document.getElementById(id);"
@@ -1607,31 +1613,69 @@ public abstract class BaseTabActivity extends Activity {
                     + "(document.head||document.documentElement).appendChild(el);}"
                     + "el.textContent='html,body,#__next,#root,main"
                     + "{background:transparent !important;}';"
+                    + "function guarded(n,cs){"
+                    + "  var tag=n.tagName;"
+                    + "  if(tag==='ASIDE'||tag==='NAV') return true;"
+                    + "  if(tag==='IMG'||tag==='VIDEO'||tag==='CANVAS') return true;"
+                    + "  var role=n.getAttribute&&n.getAttribute('role');"
+                    + "  if(role==='dialog'||role==='navigation'||role==='menu'"
+                    + "      ||role==='listbox'||role==='tooltip') return true;"
+                    + "  if(parseFloat(cs.borderTopLeftRadius)>=4"
+                    + "      ||parseFloat(cs.borderTopRightRadius)>=4"
+                    + "      ||parseFloat(cs.borderBottomLeftRadius)>=4"
+                    + "      ||parseFloat(cs.borderBottomRightRadius)>=4) return true;"
+                    + "  if(cs.boxShadow&&cs.boxShadow!=='none') return true;"
+                    + "  if(n.children&&n.children.length===1){"
+                    + "    var c=n.children[0].tagName;"
+                    + "    if(c==='IMG'||c==='VIDEO'||c==='CANVAS') return true;"
+                    + "  }"
+                    + "  return false;"
+                    + "}"
+                    + "function clearEl(n){"
+                    + "  var cs=getComputedStyle(n);"
+                    + "  if(guarded(n,cs)) return;"
+                    + "  var bg=cs.backgroundColor;"
+                    + "  var bgImg=cs.backgroundImage;"
+                    + "  if(bg&&bg!=='transparent'&&bg!=='rgba(0, 0, 0, 0)'){"
+                    + "    n.style.setProperty('background-color','transparent','important');"
+                    + "    n.setAttribute('data-park-bg-cleared','1');"
+                    + "  }"
+                    + "  if(bgImg&&bgImg.indexOf('gradient')>=0){"
+                    + "    n.style.setProperty('background-image','none','important');"
+                    + "    n.setAttribute('data-park-bg-cleared','1');"
+                    + "  }"
+                    + "}"
                     + "function clearBig(){"
                     + "  var vw=window.innerWidth, vh=window.innerHeight;"
-                    + "  var nodes=document.querySelectorAll('div,section,main,header,aside,nav');"
-                    + "  for(var i=0;i<nodes.length;i++){"
-                    + "    var n=nodes[i];"
-                    + "    var r=n.getBoundingClientRect();"
-                    + "    if(r.width<vw*0.35 || r.height<vh*0.8) continue;"
-                    + "    if(n.querySelector('img,video,canvas')"
-                    + "        && !n.querySelector('textarea,[contenteditable]')) continue;"
-                    + "    var role=n.getAttribute('role');"
-                    + "    if(role==='dialog'||role==='navigation'||role==='menu') continue;"
-                    + "    if(n.querySelectorAll('a').length>15"
-                    + "        && !n.querySelector('textarea,[contenteditable]')"
-                    + "        && r.width<vw*0.95) continue;"
-                    + "    var cs=getComputedStyle(n);"
-                    + "    var bg=cs.backgroundColor;"
-                    + "    var bgImg=cs.backgroundImage;"
-                    + "    var isGradient=bgImg && bgImg.indexOf('gradient')>=0;"
-                    + "    if(bg && bg!=='transparent' && bg!=='rgba(0, 0, 0, 0)'){"
-                    + "      n.style.setProperty('background-color','transparent','important');"
-                    + "      n.setAttribute('data-park-bg-cleared','1');"
+                    // (1) direct ancestor chains of main and the composer
+                    + "  var seeds=[];"
+                    + "  var main=document.querySelector('main');"
+                    + "  if(main) seeds.push(main);"
+                    + "  var comp=document.querySelector('textarea,[contenteditable=\"true\"]');"
+                    + "  if(comp) seeds.push(comp);"
+                    + "  for(var s=0;s<seeds.length;s++){"
+                    + "    var n=seeds[s];"
+                    + "    while(n&&n!==document.body){"
+                    + "      if(n.nodeType===1) clearEl(n);"
+                    + "      n=n.parentElement;"
                     + "    }"
-                    + "    if(isGradient){"
-                    + "      n.style.setProperty('background-image','none','important');"
-                    + "      n.setAttribute('data-park-bg-cleared','1');"
+                    + "  }"
+                    // (2) large containers matching the page base color
+                    + "  var pageBg=getComputedStyle(document.body).backgroundColor;"
+                    + "  if(!pageBg||pageBg==='transparent'"
+                    + "      ||pageBg==='rgba(0, 0, 0, 0)'){"
+                    + "    pageBg=getComputedStyle(document.documentElement).backgroundColor;"
+                    + "  }"
+                    + "  if(pageBg&&pageBg!=='transparent'"
+                    + "      &&pageBg!=='rgba(0, 0, 0, 0)'){"
+                    + "    var nodes=document.querySelectorAll('div,section,main');"
+                    + "    for(var i=0;i<nodes.length;i++){"
+                    + "      var m=nodes[i];"
+                    + "      var r=m.getBoundingClientRect();"
+                    + "      if(r.width<vw*0.5||r.height<vh*0.6) continue;"
+                    + "      var cs=getComputedStyle(m);"
+                    + "      if(cs.backgroundColor!==pageBg) continue;"
+                    + "      clearEl(m);"
                     + "    }"
                     + "  }"
                     + "}"
@@ -1642,11 +1686,15 @@ public abstract class BaseTabActivity extends Activity {
                     + "    if(pending) return; pending=true;"
                     + "    setTimeout(function(){pending=false;clearBig();},60);"
                     + "  };"
+                    + "  var scheduleResize=function(){"
+                    + "    setTimeout(clearBig,150);"
+                    + "    setTimeout(clearBig,600);"
+                    + "  };"
                     + "  window.__parkBgObserver=new MutationObserver(schedule);"
                     + "  window.__parkBgObserver.observe(document.documentElement,"
                     + "    {childList:true,subtree:true});"
-                    + "  window.addEventListener('resize', schedule);"
-                    + "  window.addEventListener('orientationchange', schedule);"
+                    + "  window.addEventListener('resize', scheduleResize);"
+                    + "  window.addEventListener('orientationchange', scheduleResize);"
                     + "}"
                     + "})()";
         } else {
