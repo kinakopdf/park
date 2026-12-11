@@ -1450,7 +1450,7 @@ public abstract class BaseTabActivity extends Activity {
                     + "    if(r.width<vw*0.7 || r.height<vh*0.5) continue;"
                     + "    var cs=getComputedStyle(n);"
                     + "    if((cs.position==='fixed'||cs.position==='absolute')"
-                    + "        && !n.querySelector('textarea')) continue;"
+                    + "        && !n.querySelector('textarea,[contenteditable=\"true\"]')) continue;"
                     + "    var bg=cs.backgroundColor;"
                     + "    if(bg && bg!=='transparent' && bg!=='rgba(0, 0, 0, 0)'){"
                     + "      n.style.setProperty('background-color','transparent','important');"
