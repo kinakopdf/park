@@ -1591,7 +1591,7 @@ public abstract class BaseTabActivity extends Activity {
                     + "  for(var i=0;i<nodes.length;i++){"
                     + "    var n=nodes[i];"
                     + "    var r=n.getBoundingClientRect();"
-                    + "    if(r.width<vw*0.7 || r.height<vh*0.5) continue;"
+                    + "    if(r.width<vw*0.35 || r.height<vh*0.5) continue;"
                     + "    var role=n.getAttribute('role');"
                     + "    if(role==='dialog'||role==='navigation'||role==='menu') continue;"
                     + "    if(n.querySelectorAll('a').length>15"
@@ -2117,68 +2117,21 @@ public abstract class BaseTabActivity extends Activity {
         }
     }
 
-    /** Pastel tint for a tab from its own chat-background setting, or
-     *  null when that tab has no background. Cached per tab. */
-    private final int[] tabTintCache = new int[4];
-    private final long[] tabTintCacheStamp = new long[4];
-
-    private Integer tabTintColor(int tab) {
-        ChatBgConfig cfg = ChatBgConfig.load(this, tab);
-        if (!cfg.isActive()) return null;
-        if (ChatBgConfig.MODE_COLOR.equals(cfg.mode)) {
-            try {
-                return Color.parseColor(cfg.color);
-            } catch (Exception e) {
-                return null;
-            }
-        }
-        java.io.File img = ChatBgConfig.imageFile(this, tab);
-        if (!img.exists()) return null;
-        long stamp = img.lastModified();
-        if (tabTintCacheStamp[tab] == stamp && tabTintCache[tab] != 0) {
-            return tabTintCache[tab];
-        }
-        try {
-            Bitmap bmp = BitmapFactory.decodeFile(img.getAbsolutePath());
-            if (bmp == null) return null;
-            Bitmap small = Bitmap.createScaledBitmap(bmp, 16, 16, true);
-            long r = 0, g = 0, b = 0;
-            for (int y = 0; y < 16; y++) {
-                for (int x = 0; x < 16; x++) {
-                    int px = small.getPixel(x, y);
-                    r += Color.red(px);
-                    g += Color.green(px);
-                    b += Color.blue(px);
-                }
-            }
-            if (small != bmp) small.recycle();
-            bmp.recycle();
-            int tint = pastelOf(Color.rgb(
-                    (int) (r / 256), (int) (g / 256), (int) (b / 256)));
-            tabTintCache[tab] = tint;
-            tabTintCacheStamp[tab] = stamp;
-            return tint;
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
     private void refreshTabLabels() {
         for (int i = 1; i <= 3; i++) {
             Button b = tabButtons[i - 1];
             if (b == null) continue;
-            Integer tint = tabTintColor(i);
             if (i == tabIndex()) {
                 b.setText("● " + tabName(i));
                 b.setTypeface(null, Typeface.BOLD);
                 b.setTextColor(colorBarText);
-                b.setBackgroundColor(tint != null
-                        ? pastelStrong(tint) : colorHighlight);
+                b.setBackgroundColor(chatBgTintActive
+                        ? pastelStrong(chatBgTintColor) : colorHighlight);
             } else {
                 b.setText(tabName(i));
                 b.setTypeface(null, Typeface.NORMAL);
                 b.setTextColor(colorBarText);
-                b.setBackgroundColor(tint != null ? tint : Color.TRANSPARENT);
+                b.setBackgroundColor(Color.TRANSPARENT);
             }
         }
     }
