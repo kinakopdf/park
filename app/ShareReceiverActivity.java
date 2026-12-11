@@ -55,7 +55,7 @@ public class ShareReceiverActivity extends Activity {
                 .setItems(items, new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
-                        openInTab(which + 1, target);
+                        chooseAction(which + 1, target);
                     }
                 })
                 .setOnCancelListener(new DialogInterface.OnCancelListener() {
@@ -67,15 +67,57 @@ public class ShareReceiverActivity extends Activity {
                 .show();
     }
 
-    private void openInTab(int tab, String url) {
-        Class<?> cls;
+    /** Second step: open in the tab browser, or copy + jump to Muse. */
+    private void chooseAction(final int tab, final String url) {
+        CharSequence[] actions = new CharSequence[]{
+                "タブ内ブラウザで開く",
+                "URLをコピーして Muse 画面へ",
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("タブ" + tab + "でどうしますか？")
+                .setItems(actions, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (which == 1) {
+                            copyAndOpenClaude(tab, url);
+                        } else {
+                            openInTab(tab, url);
+                        }
+                    }
+                })
+                .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                    @Override
+                    public void onCancel(DialogInterface dialog) {
+                        finish();
+                    }
+                })
+                .show();
+    }
+
+    private Class<?> tabClass(int tab) {
         switch (tab) {
-            case 2: cls = Tab2Activity.class; break;
-            case 3: cls = Tab3Activity.class; break;
-            default: cls = Tab1Activity.class; break;
+            case 2: return Tab2Activity.class;
+            case 3: return Tab3Activity.class;
+            default: return Tab1Activity.class;
         }
-        Intent intent = new Intent(this, cls);
+    }
+
+    private void openInTab(int tab, String url) {
+        Intent intent = new Intent(this, tabClass(tab));
         intent.putExtra(BaseTabActivity.EXTRA_OPEN_URL, url);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        startActivity(intent);
+        finish();
+    }
+
+    private void copyAndOpenClaude(int tab, String url) {
+        android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("url", url));
+        }
+        Intent intent = new Intent(this, tabClass(tab));
+        intent.putExtra(BaseTabActivity.EXTRA_SHOW_CLAUDE, true);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         startActivity(intent);
         finish();

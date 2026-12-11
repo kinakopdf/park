@@ -79,6 +79,12 @@ public abstract class BaseTabActivity extends Activity {
     /** Extra key ShareReceiverActivity uses to hand a shared URL to a tab. */
     public static final String EXTRA_OPEN_URL = "park_open_url";
 
+    /**
+     * Extra key ShareReceiverActivity uses for "copy URL and open the Muse
+     * view": the URL is already on the clipboard; just show Muse + toast.
+     */
+    public static final String EXTRA_SHOW_CLAUDE = "park_show_claude";
+
     private TabWebViewHolder holder;
     private WebView museWebView;
     private WebView browserWebView;
@@ -312,6 +318,14 @@ public abstract class BaseTabActivity extends Activity {
      */
     private void handleSharedUrl(Intent intent) {
         if (intent == null) return;
+        if (intent.getBooleanExtra(EXTRA_SHOW_CLAUDE, false)) {
+            intent.removeExtra(EXTRA_SHOW_CLAUDE);
+            setBrowserVisible(false);
+            Toast.makeText(this,
+                    "URLをコピーしました。そのまま Muse に貼り付けられます",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         String url = intent.getStringExtra(EXTRA_OPEN_URL);
         if (url == null) return;
         intent.removeExtra(EXTRA_OPEN_URL);
