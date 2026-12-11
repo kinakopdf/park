@@ -98,15 +98,5 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps a user-enabled remote browser bridge connection alive" />
         </service>
-        <!-- 忍ブラウザ: isolated private browser in its own process;
-             Muse can operate it only while it is open. -->
-        <activity
-            android:name=".StealthBrowserActivity"
-            android:process=":stealth"
-            android:exported="false"
-            android:excludeFromRecents="true"
-            android:windowSoftInputMode="adjustResize"
-            android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout"
-            android:theme="@style/AppTheme" />
     </application>
 </manifest>
