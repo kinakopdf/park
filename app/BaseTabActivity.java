@@ -1579,21 +1579,31 @@ public abstract class BaseTabActivity extends Activity {
                         chatBgImage.setImageBitmap(bmp);
                     }
                 }
-                chatBgImage.setVisibility(View.GONE);
-                chatBgOverlay.setVisibility(View.GONE);
+                chatBgImage.setVisibility(View.VISIBLE);
+                int base = "dark".equals(chatBgCfg.overlayTone)
+                        ? Color.BLACK : Color.WHITE;
+                chatBgOverlay.setBackgroundColor(Color.argb(
+                        chatBgCfg.overlayAlpha * 255 / 100,
+                        Color.red(base), Color.green(base), Color.blue(base)));
+                chatBgOverlay.setVisibility(View.VISIBLE);
             } else {
                 active = false;
                 key = "off";
             }
         } else if (active) {
             chatBgImage.setVisibility(View.GONE);
-            chatBgOverlay.setVisibility(View.GONE);
+            try {
+                chatBgOverlay.setBackgroundColor(Color.parseColor(chatBgCfg.color));
+            } catch (Exception e) {
+                chatBgOverlay.setBackgroundColor(Color.parseColor("#F5ECD7"));
+            }
+            chatBgOverlay.setVisibility(View.VISIBLE);
         }
         if (!active) {
             chatBgImage.setVisibility(View.GONE);
             chatBgOverlay.setVisibility(View.GONE);
         }
-        museWebView.setBackgroundColor(colorRootBg);
+        museWebView.setBackgroundColor(active ? Color.TRANSPARENT : colorRootBg);
         chatBgTintActive = active;
         // Theme colors are already pastel; wallpaper averages need softening.
         chatBgTintColor = chatBgCfg != null
@@ -1658,42 +1668,106 @@ public abstract class BaseTabActivity extends Activity {
     private void injectChatBgCss(boolean active) {
         if (museWebView == null) return;
         String js;
-        if (active && chatBgCfg != null) {
-            // mix-blend overlay (Gemini proposal): no DOM transparency
-            // surgery. A fixed, pointer-transparent layer blends the
-            // wallpaper/color over the page: multiply on light screens
-            // (white takes the wallpaper, black text stays crisp),
-            // screen on dark screens.
-            double opacity = (100 - chatBgCfg.overlayAlpha) / 100.0;
-            String blend = "dark".equals(chatBgCfg.overlayTone)
-                    ? "screen" : "multiply";
-            String bg;
-            if (ChatBgConfig.MODE_IMAGE.equals(chatBgCfg.mode)) {
-                long mtime = ChatBgConfig.imageFile(this, tabIndex())
-                        .lastModified();
-                bg = "url('https://muse.ai/__park_bg__.jpg?t=" + mtime
-                        + "') center/cover no-repeat";
-            } else {
-                String color = chatBgCfg.color;
-                if (color == null || !color.matches("#[0-9a-fA-F]{6}")) {
-                    color = "#F5ECD7";
-                }
-                bg = color;
-            }
-            js = "(function(){"
-                    + "var d=document.getElementById('park-blend-bg');"
-                    + "if(!d){d=document.createElement('div');"
-                    + "d.id='park-blend-bg';document.body.appendChild(d);}"
-                    + "d.style.cssText='position:fixed;inset:0;"
-                    + "pointer-events:none;z-index:2147483647;"
-                    + "mix-blend-mode:" + blend + ";"
-                    + "opacity:" + opacity + ";"
-                    + "background:" + bg + ";';"
+        if (active) {
+            // 3-point intersection (Gemini proposal): elements present at
+            // all of 20%/45%/70% height along the composer's center line
+            // are the true background containers; bubbles and images do
+            // not span all three points.
+            js = ""
+                    + "(function(){"
+                    + "  var id='park-chat-bg';"
+                    + "  var el=document.getElementById(id);"
+                    + "  if(!el){el=document.createElement('style');el.id=id;"
+                    + "    (document.head||document.documentElement).appendChild(el);}"
+                    + "  el.textContent='html,body,#__next,#root,main{background:transparent !important;}';"
+                    + "  var blend=document.getElementById('park-blend-bg');"
+                    + "  if(blend)blend.remove();"
+                    + "  function guarded(n,cs){"
+                    + "    var tag=n.tagName;"
+                    + "    if(tag==='IMG'||tag==='VIDEO'||tag==='CANVAS'||tag==='ASIDE'"
+                    + "        ||tag==='NAV'||tag==='HEADER'||tag==='FOOTER') return true;"
+                    + "    var role=n.getAttribute&&n.getAttribute('role');"
+                    + "    if(role==='dialog'||role==='navigation'||role==='menu'"
+                    + "        ||role==='listbox'||role==='tooltip') return true;"
+                    + "    if(cs.boxShadow&&cs.boxShadow!=='none') return true;"
+                    + "    var rad=Math.max(parseFloat(cs.borderTopLeftRadius)||0,"
+                    + "        parseFloat(cs.borderTopRightRadius)||0,"
+                    + "        parseFloat(cs.borderBottomLeftRadius)||0,"
+                    + "        parseFloat(cs.borderBottomRightRadius)||0);"
+                    + "    if(rad>=4){"
+                    + "      var r=n.getBoundingClientRect();"
+                    + "      var outer=r.width>=window.innerWidth*0.45"
+                    + "          &&r.height>=window.innerHeight*0.85;"
+                    + "      if(!outer) return true;"
+                    + "    }"
+                    + "    return false;"
+                    + "  }"
+                    + "  function clearEl(n){"
+                    + "    var cs=getComputedStyle(n);"
+                    + "    if(guarded(n,cs)) return;"
+                    + "    var bg=cs.backgroundColor;"
+                    + "    if(bg&&bg!=='transparent'&&bg!=='rgba(0, 0, 0, 0)'){"
+                    + "      n.style.setProperty('background-color','transparent','important');"
+                    + "      n.setAttribute('data-park-bg-cleared','1');"
+                    + "    }"
+                    + "    var bgImg=cs.backgroundImage;"
+                    + "    if(bgImg&&bgImg.indexOf('gradient')>=0){"
+                    + "      n.style.setProperty('background-image','none','important');"
+                    + "      n.setAttribute('data-park-bg-cleared','1');"
+                    + "    }"
+                    + "  }"
+                    + "  function clearBig(){"
+                    + "    var vw=window.innerWidth, vh=window.innerHeight;"
+                    + "    var comp=document.querySelector('textarea,[contenteditable=\"true\"]');"
+                    + "    var cx=vw*0.5;"
+                    + "    if(comp){"
+                    + "      var cr=comp.getBoundingClientRect();"
+                    + "      if(cr.width>0) cx=cr.left+cr.width*0.5;"
+                    + "    }"
+                    + "    var ys=[vh*0.20, vh*0.45, vh*0.70];"
+                    + "    var stacks=ys.map(function(y){return document.elementsFromPoint(cx,y);});"
+                    + "    var common=stacks[0].filter(function(n){"
+                    + "      return stacks[1].indexOf(n)>=0&&stacks[2].indexOf(n)>=0;"
+                    + "    });"
+                    + "    common.forEach(clearEl);"
+                    + "    var n=comp;"
+                    + "    while(n&&n!==document.body){"
+                    + "      if(n.nodeType===1) clearEl(n);"
+                    + "      n=n.parentElement;"
+                    + "    }"
+                    + "  }"
+                    + "  clearBig();"
+                    + "  if(!window.__parkBgObserver){"
+                    + "    var pending=false;"
+                    + "    var schedule=function(){"
+                    + "      if(pending) return; pending=true;"
+                    + "      setTimeout(function(){pending=false;clearBig();},60);"
+                    + "    };"
+                    + "    var scheduleResize=function(){"
+                    + "      setTimeout(clearBig,150);"
+                    + "      setTimeout(clearBig,600);"
+                    + "    };"
+                    + "    window.__parkBgObserver=new MutationObserver(schedule);"
+                    + "    window.__parkBgObserver.observe(document.documentElement,"
+                    + "      {childList:true,subtree:true});"
+                    + "    window.addEventListener('resize',scheduleResize);"
+                    + "    window.addEventListener('orientationchange',scheduleResize);"
+                    + "  }"
                     + "})()";
         } else {
             js = "(function(){"
-                    + "var d=document.getElementById('park-blend-bg');"
-                    + "if(d)d.remove();"
+                    + "var el=document.getElementById('park-chat-bg');"
+                    + "if(el)el.remove();"
+                    + "var blend=document.getElementById('park-blend-bg');"
+                    + "if(blend)blend.remove();"
+                    + "if(window.__parkBgObserver){window.__parkBgObserver.disconnect();"
+                    + "window.__parkBgObserver=null;}"
+                    + "var cleared=document.querySelectorAll('[data-park-bg-cleared]');"
+                    + "for(var i=0;i<cleared.length;i++){"
+                    + "  cleared[i].style.removeProperty('background-color');"
+                    + "  cleared[i].style.removeProperty('background-image');"
+                    + "  cleared[i].removeAttribute('data-park-bg-cleared');"
+                    + "}"
                     + "})()";
         }
         try {
@@ -2275,6 +2349,7 @@ public abstract class BaseTabActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        applyChatBg(true);
         holder.attachContext(this);
         holder.keepWebViewsRunning();
         syncUiState();
