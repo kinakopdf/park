@@ -1450,6 +1450,21 @@ public abstract class BaseTabActivity extends Activity {
      * containers only. Hidden (and CSS removed) while the in-app browser
      * is showing or the mode is OFF.
      */
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // Fold open/close resizes the WebView; re-apply the background
+        // transparency after the page settles into the new layout.
+        if (museWebView != null) {
+            museWebView.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (!isFinishing() && !isDestroyed()) applyChatBg(true);
+                }
+            }, 600);
+        }
+    }
+
     private void applyChatBg(boolean forceCss) {
         if (webContainer == null || museWebView == null || holder == null) return;
         if (chatBgCfg == null) {
@@ -1596,12 +1611,15 @@ public abstract class BaseTabActivity extends Activity {
                     + "clearBig();"
                     + "if(!window.__parkBgObserver){"
                     + "  var pending=false;"
-                    + "  window.__parkBgObserver=new MutationObserver(function(){"
+                    + "  var schedule=function(){"
                     + "    if(pending) return; pending=true;"
                     + "    setTimeout(function(){pending=false;clearBig();},400);"
-                    + "  });"
+                    + "  };"
+                    + "  window.__parkBgObserver=new MutationObserver(schedule);"
                     + "  window.__parkBgObserver.observe(document.documentElement,"
                     + "    {childList:true,subtree:true});"
+                    + "  window.addEventListener('resize', schedule);"
+                    + "  window.addEventListener('orientationchange', schedule);"
                     + "}"
                     + "})()";
         } else {
