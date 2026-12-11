@@ -904,11 +904,29 @@ public abstract class BaseTabActivity extends Activity {
         @android.webkit.JavascriptInterface
         public void save(final String name, final String mime, final String base64) {
             // Only the muse.ai page itself may save attachments; the
-            // bridge is visible to every frame in this WebView.
-            final String pageUrl = museWebView != null ? museWebView.getUrl() : null;
-            String host = pageUrl != null ? Uri.parse(pageUrl).getHost() : null;
-            if (host == null || !(host.equals("muse.ai")
-                    || host.endsWith(".muse.ai"))) {
+            // bridge is visible to every frame in this WebView. The
+            // origin check must run on the UI thread (WebView methods
+            // are UI-thread only; the JS bridge runs elsewhere).
+            final boolean[] originOk = {false};
+            final java.util.concurrent.CountDownLatch latch =
+                    new java.util.concurrent.CountDownLatch(1);
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    String pageUrl = museWebView != null
+                            ? museWebView.getUrl() : null;
+                    String host = pageUrl != null
+                            ? Uri.parse(pageUrl).getHost() : null;
+                    originOk[0] = host != null && (host.equals("muse.ai")
+                            || host.endsWith(".muse.ai"));
+                    latch.countDown();
+                }
+            });
+            try {
+                latch.await(3, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+            }
+            if (!originOk[0]) {
                 return;
             }
             if (base64 == null || base64.length() > 34_000_000) { // ~25MB
