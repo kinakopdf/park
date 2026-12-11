@@ -902,6 +902,7 @@ public abstract class BaseTabActivity extends Activity {
         final int ID_UA_COMPAT = 7;
         final int ID_AUDIT = 8;
         final int ID_ADBLOCK = 9;
+        final int ID_HUMAN = 10;
 
         popup.getMenu().add(0, ID_RELOAD, 0, "再読込");
         popup.getMenu().add(0, ID_BRIDGE, 1, "自動操作ブリッジ設定（Muse VM連携）");
@@ -913,10 +914,14 @@ public abstract class BaseTabActivity extends Activity {
                 BridgeConfig.load(this, tabIndex()).adBlock
                         ? "広告・トラッカーブロック: ON"
                         : "広告・トラッカーブロック: OFF（タップでON）");
-        popup.getMenu().add(0, ID_BATTERY, 4, "バッテリー最適化を除外（Doze対策）");
-        popup.getMenu().add(0, ID_CHROME, 5, "現在のページを外部ブラウザで開く");
-        popup.getMenu().add(0, ID_AUDIT, 6, "操作履歴（監査ログ）");
-        popup.getMenu().add(0, ID_RENAME, 7, "このタブの名前を変更");
+        popup.getMenu().add(0, ID_HUMAN, 4,
+                BridgeConfig.load(this, tabIndex()).humanMode
+                        ? "手動操作風モード: ON"
+                        : "手動操作風モード: OFF（タップでON）");
+        popup.getMenu().add(0, ID_BATTERY, 5, "バッテリー最適化を除外（Doze対策）");
+        popup.getMenu().add(0, ID_CHROME, 6, "現在のページを外部ブラウザで開く");
+        popup.getMenu().add(0, ID_AUDIT, 7, "操作履歴（監査ログ）");
+        popup.getMenu().add(0, ID_RENAME, 8, "このタブの名前を変更");
 
         popup.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
             @Override
@@ -966,6 +971,17 @@ public abstract class BaseTabActivity extends Activity {
                         Toast.makeText(BaseTabActivity.this, next.adBlock
                                 ? "広告・トラッカーブロックを ON にしました"
                                 : "広告・トラッカーブロックを OFF にしました",
+                                Toast.LENGTH_SHORT).show();
+                        return true;
+                    }
+                    case ID_HUMAN: {
+                        BridgeConfig cur = BridgeConfig.load(
+                                BaseTabActivity.this, tabIndex());
+                        BridgeConfig next = cur.withHumanMode(!cur.humanMode);
+                        BridgeConfig.save(BaseTabActivity.this, tabIndex(), next);
+                        Toast.makeText(BaseTabActivity.this, next.humanMode
+                                ? "手動操作風モードを ON にしました"
+                                : "手動操作風モードを OFF にしました",
                                 Toast.LENGTH_SHORT).show();
                         return true;
                     }
@@ -1210,12 +1226,13 @@ public abstract class BaseTabActivity extends Activity {
                         if (gasUrl.isEmpty() && workersUrl.isEmpty() && !current.hasRelayChannels()) {
                             // No relay channels before or now: keep the legacy single-URL config (ntfy / custom relay).
                             next = new BridgeConfig(enabled, current.relayUrl, tok, allowEval,
-                                    "", "", current.uaCompat, allowedDomains, current.adBlock);
+                                    "", "", current.uaCompat, allowedDomains, current.adBlock,
+                                    current.humanMode);
                         } else {
                             BridgeConfig tmp = new BridgeConfig(enabled, "", tok, allowEval, gasUrl, workersUrl);
                             next = new BridgeConfig(enabled, tmp.mainChannelUrl(), tok, allowEval,
                                     gasUrl, workersUrl, current.uaCompat, allowedDomains,
-                                    current.adBlock);
+                                    current.adBlock, current.humanMode);
                         }
                         BridgeConfig.save(BaseTabActivity.this, tabIndex(), next);
                         if (enabled) {

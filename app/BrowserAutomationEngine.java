@@ -1,6 +1,9 @@
 package jp.kinako.house;
 
 import android.os.Handler;
+import android.os.SystemClock;
+import android.view.MotionEvent;
+import android.view.View;
 import android.os.Looper;
 import android.webkit.ValueCallback;
 import android.webkit.WebView;
@@ -101,13 +104,11 @@ public final class BrowserAutomationEngine {
             + "}";
 
     /**
-     * JS body that clicks the element in variable `el` (danger guard included).
-     * Expects `confirm` and `healed` vars. Before clicking, refuses disabled
-     * elements and elements covered by another element at their center point
-     * (cookie banners, popups, ...), so a covered target never reports a
-     * misleading ok:true for a click that landed on the overlay.
+     * Click pre-checks shared by the instant and human-like paths: refuse
+     * disabled elements and danger-labelled ones (without confirm).
+     * Expects `el`, `confirm`, `healed` vars; defines `lbl`.
      */
-    private static final String JS_CLICK_BODY =
+    private static final String JS_CLICK_CHECKS =
             "var lbl=__lbl(el);"
             + "if(el.disabled===true || el.getAttribute('aria-disabled')==='true'"
             + "    || (el.closest && el.closest('fieldset[disabled]'))){"
@@ -118,9 +119,15 @@ public final class BrowserAutomationEngine {
             + "if(!confirm && danger.test(lbl)){"
             + "  return JSON.stringify({ok:false, needsConfirmation:true, elementText:lbl, "
             + "    error:'危険操作ガードにより停止しました。実行するには --confirm (confirm=true) を指定してください'});"
-            + "}"
-            + "if(el.scrollIntoView) el.scrollIntoView({block:'center', inline:'center'});"
-            + "try{"
+            + "}";
+
+    /**
+     * Occlusion check: refuse when another element covers the target's
+     * center (cookie banners, popups, ...), so a covered target never
+     * reports a misleading ok:true. Expects `el` and `lbl`.
+     */
+    private static final String JS_CLICK_OCCLUSION =
+            "try{"
             + "  var r=el.getBoundingClientRect();"
             + "  var cx=r.left+r.width/2, cy=r.top+r.height/2;"
             + "  if(r.width>0 && r.height>0 && cx>=0 && cy>=0"
@@ -136,9 +143,46 @@ public final class BrowserAutomationEngine {
             + "        error:'要素が別の要素に覆われているためクリックできません（覆っている要素: '+cover+'）'});"
             + "    }"
             + "  }"
-            + "}catch(e){}"
+            + "}catch(e){}";
+
+    /** Instant click body (humanMode OFF). Expects `el`, `confirm`, `healed`. */
+    private static final String JS_CLICK_BODY =
+            JS_CLICK_CHECKS
+            + "if(el.scrollIntoView) el.scrollIntoView({block:'center', inline:'center'});"
+            + JS_CLICK_OCCLUSION
             + "el.click();"
             + "return JSON.stringify({ok:true, clickedText:lbl, healed:!!healed, url:location.href});";
+
+    /**
+     * Human-like click, phase 1: checks, remember the element, smooth-scroll
+     * it into view when off-screen. Java then waits and asks for the tap
+     * point (phase 2) before dispatching a real touch / event sequence.
+     */
+    private static final String JS_HUMAN_CLICK_PREPARE =
+            JS_CLICK_CHECKS
+            + "window.__parkEl=el;"
+            + "var r0=el.getBoundingClientRect();"
+            + "var inView=r0.width>0 && r0.height>0 && r0.bottom>0 && r0.right>0"
+            + "  && r0.top<window.innerHeight && r0.left<window.innerWidth;"
+            + "if(!inView && el.scrollIntoView)"
+            + "  el.scrollIntoView({behavior:'smooth', block:'center', inline:'center'});"
+            + "return JSON.stringify({ok:true, humanPrepare:true, scrolled:!inView,"
+            + "  clickedText:lbl, healed:!!healed});";
+
+    /** Human-like click, phase 2: occlusion check + jittered tap point. */
+    private static final String JS_HUMAN_CLICK_POINT =
+            "var el=window.__parkEl;"
+            + "if(!el) return JSON.stringify({ok:false, error:'要素が見つかりません'});"
+            + "var lbl=__lbl(el);"
+            + JS_CLICK_OCCLUSION
+            + "var r=el.getBoundingClientRect();"
+            + "var x=r.left+r.width*(0.5+(Math.random()-0.5)*0.4);"
+            + "var y=r.top+r.height*(0.5+(Math.random()-0.5)*0.4);"
+            + "return JSON.stringify({ok:true, x:x, y:y, clickedText:lbl});";
+
+    private static long randMs(long min, long max) {
+        return min + (long) (Math.random() * (max - min + 1));
+    }
 
     /** JS body that types into the element in variable `el`. Expects `val`, `doSubmit`, `confirm` vars. */
     private static final String JS_TYPE_BODY =
@@ -155,7 +199,164 @@ public final class BrowserAutomationEngine {
             + "}"
             + "return JSON.stringify({ok:true, url:location.href});";
 
+    /**
+     * Human-like type, phase 1: submit-confirm precheck, remember the
+     * element, smooth-scroll + focus. Java then feeds the text in chunks.
+     * Expects `el`, `doSubmit`, `confirm` vars.
+     */
+    private static final String JS_HUMAN_TYPE_PREPARE =
+            "if(doSubmit && !confirm){ return JSON.stringify({ok:false, needsConfirmation:true, error:'フォーム送信には confirm=true が必要です'}); }"
+            + "window.__parkEl=el;"
+            + "if(el.scrollIntoView) el.scrollIntoView({behavior:'smooth', block:'center', inline:'center'});"
+            + "el.focus();"
+            + "return JSON.stringify({ok:true, humanPrepare:true});";
+
     private BrowserAutomationEngine() {}
+
+    /**
+     * Human-like click, phases 2-3: wait for the smooth scroll, get the
+     * jittered tap point (occlusion-checked), then dispatch a real touch
+     * when the WebView is on screen, or a pointer/mouse event sequence
+     * when it is not (screen off / background).
+     */
+    private static JSONObject finishHumanClick(final WebView wv, JSONObject prep)
+            throws Exception {
+        Thread.sleep(prep.optBoolean("scrolled", false)
+                ? randMs(300, 650) : randMs(80, 200));
+        JSONObject point = evalJsonObject(wv,
+                "(function(){" + JS_HELPERS + JS_HUMAN_CLICK_POINT + "})()");
+        if (!point.optBoolean("ok", false)) {
+            return point;
+        }
+        final double cssX = point.optDouble("x", 0);
+        final double cssY = point.optDouble("y", 0);
+        final AtomicReference<Boolean> visible = new AtomicReference<>(false);
+        final AtomicReference<Float> scale = new AtomicReference<>(1f);
+        runOnMainSync(new Runnable() {
+            @Override
+            public void run() {
+                visible.set(wv.getWidth() > 0 && wv.getHeight() > 0
+                        && wv.isShown()
+                        && wv.getWindowVisibility() == View.VISIBLE);
+                float s = wv.getScale();
+                scale.set(s > 0 ? s : wv.getResources().getDisplayMetrics().density);
+            }
+        });
+        String method;
+        if (visible.get()) {
+            final float x = (float) (cssX * scale.get());
+            final float y = (float) (cssY * scale.get());
+            final long downTime = SystemClock.uptimeMillis();
+            runOnMainSync(new Runnable() {
+                @Override
+                public void run() {
+                    MotionEvent down = MotionEvent.obtain(downTime,
+                            SystemClock.uptimeMillis(), MotionEvent.ACTION_DOWN, x, y, 0);
+                    wv.dispatchTouchEvent(down);
+                    down.recycle();
+                }
+            });
+            Thread.sleep(randMs(60, 130));
+            runOnMainSync(new Runnable() {
+                @Override
+                public void run() {
+                    MotionEvent up = MotionEvent.obtain(downTime,
+                            SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, 0);
+                    wv.dispatchTouchEvent(up);
+                    up.recycle();
+                }
+            });
+            method = "touch";
+        } else {
+            String coords = "clientX:" + cssX + ",clientY:" + cssY
+                    + ",bubbles:true,cancelable:true,view:window";
+            evalJsonObject(wv, "(function(){var el=window.__parkEl;"
+                    + "if(!el) return JSON.stringify({ok:false,error:'要素が見つかりません'});"
+                    + "try{el.dispatchEvent(new PointerEvent('pointerdown',{" + coords
+                    + ",pointerId:1,pointerType:'touch',isPrimary:true}));}catch(e){}"
+                    + "el.dispatchEvent(new MouseEvent('mousedown',{" + coords + "}));"
+                    + "return JSON.stringify({ok:true});})()");
+            Thread.sleep(randMs(60, 120));
+            evalJsonObject(wv, "(function(){var el=window.__parkEl;"
+                    + "if(!el) return JSON.stringify({ok:false,error:'要素が見つかりません'});"
+                    + "try{el.dispatchEvent(new PointerEvent('pointerup',{" + coords
+                    + ",pointerId:1,pointerType:'touch',isPrimary:true}));}catch(e){}"
+                    + "el.dispatchEvent(new MouseEvent('mouseup',{" + coords + "}));"
+                    + "el.dispatchEvent(new MouseEvent('click',{" + coords + "}));"
+                    + "return JSON.stringify({ok:true});})()");
+            method = "events";
+        }
+        JSONObject res = new JSONObject();
+        res.put("ok", true);
+        res.put("clickedText", point.optString("clickedText",
+                prep.optString("clickedText", "")));
+        res.put("healed", prep.optBoolean("healed", false));
+        res.put("human", true);
+        res.put("method", method);
+        return res;
+    }
+
+    /**
+     * Human-like type, phase 2: feed the text in small chunks with natural
+     * pauses (total pause budget ~2.5s), then change/blur and optional
+     * submit. The element was stored by JS_HUMAN_TYPE_PREPARE.
+     */
+    private static JSONObject finishHumanType(WebView wv, String text, boolean submit)
+            throws Exception {
+        Thread.sleep(randMs(150, 300));
+        int len = text.length();
+        int chunks = len == 0 ? 1 : Math.max(1, Math.min(24, (len + 2) / 3));
+        long budgetMs = 2500L;
+        int pos = 0;
+        for (int i = 0; i < chunks && pos < len; i++) {
+            int remaining = len - pos;
+            int chunksLeft = chunks - i;
+            int take = chunksLeft == 1 ? remaining
+                    : Math.max(1, Math.min(remaining - (chunksLeft - 1),
+                            (int) randMs(1, 3) + remaining / chunksLeft - 1));
+            pos += take;
+            String cumulative = text.substring(0, pos);
+            JSONObject r = evalJsonObject(wv,
+                    "(function(){var el=window.__parkEl;"
+                    + "if(!el) return JSON.stringify({ok:false,error:'入力要素が見つかりません'});"
+                    + "var val=" + JSONObject.quote(cumulative) + ";"
+                    + "var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;"
+                    + "var desc=Object.getOwnPropertyDescriptor(proto,'value');"
+                    + "if(desc && desc.set){ desc.set.call(el, val); } else { el.value=val; }"
+                    + "el.dispatchEvent(new Event('input',{bubbles:true}));"
+                    + "return JSON.stringify({ok:true});})()");
+            if (!r.optBoolean("ok", false)) {
+                return r;
+            }
+            if (pos < len) {
+                long cap = budgetMs / Math.max(1, chunksLeft - 1);
+                long delay = cap >= 120 ? randMs(40, 120)
+                        : cap >= 40 ? randMs(40, cap) : Math.max(0, cap);
+                budgetMs -= delay;
+                if (delay > 0) Thread.sleep(delay);
+            }
+        }
+        if (len == 0) {
+            evalJsonObject(wv, "(function(){var el=window.__parkEl;"
+                    + "if(!el) return JSON.stringify({ok:false,error:'入力要素が見つかりません'});"
+                    + "var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;"
+                    + "var desc=Object.getOwnPropertyDescriptor(proto,'value');"
+                    + "if(desc && desc.set){ desc.set.call(el, ''); } else { el.value=''; }"
+                    + "el.dispatchEvent(new Event('input',{bubbles:true}));"
+                    + "return JSON.stringify({ok:true});})()");
+        }
+        Thread.sleep(randMs(150, 300));
+        return evalJsonObject(wv,
+                "(function(){var el=window.__parkEl;"
+                + "if(!el) return JSON.stringify({ok:false,error:'入力要素が見つかりません'});"
+                + "el.dispatchEvent(new Event('change',{bubbles:true}));"
+                + "el.blur();"
+                + (submit
+                        ? "if(el.form){ el.form.submit(); }"
+                          + "else { el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,bubbles:true})); }"
+                        : "")
+                + "return JSON.stringify({ok:true, human:true, url:location.href});})()");
+    }
 
     public static JSONObject execute(TabWebViewHolder holder, BridgeConfig cfg, JSONObject cmd) {
         String action = cmd.optString("action", "").trim();
@@ -186,19 +387,19 @@ public final class BrowserAutomationEngine {
             case "read":
                 return handleRead(wv, cmd);
             case "click_index":
-                return handleClick(wv, cmd, true);
+                return handleClick(wv, cfg, cmd, true);
             case "click_selector":
-                return handleClick(wv, cmd, false);
+                return handleClick(wv, cfg, cmd, false);
             case "click_text":
-                return handleClickText(wv, cmd);
+                return handleClickText(wv, cfg, cmd);
             case "type_index":
-                return handleType(wv, cmd, true);
+                return handleType(wv, cfg, cmd, true);
             case "type_selector":
-                return handleType(wv, cmd, false);
+                return handleType(wv, cfg, cmd, false);
             case "type_text":
-                return handleTypeText(wv, cmd);
+                return handleTypeText(wv, cfg, cmd);
             case "scroll":
-                return handleScroll(wv, cmd);
+                return handleScroll(wv, cfg, cmd);
             case "back":
                 return handleNav(wv, "back");
             case "forward":
@@ -340,6 +541,11 @@ public final class BrowserAutomationEngine {
             if (!ok) {
                 failedAt = i;
                 if (stopOnError) break;
+            }
+            if (cfg.humanMode && i < steps.length() - 1
+                    && (act.startsWith("click") || act.startsWith("type")
+                        || "scroll".equals(act) || "open".equals(act))) {
+                Thread.sleep(randMs(350, 800));
             }
         }
         JSONObject out = new JSONObject();
@@ -525,7 +731,7 @@ public final class BrowserAutomationEngine {
         return out;
     }
 
-    private static JSONObject handleClick(WebView wv, JSONObject cmd, boolean byIndex) throws Exception {
+    private static JSONObject handleClick(WebView wv, BridgeConfig cfg, JSONObject cmd, boolean byIndex) throws Exception {
         boolean confirm = cmd.optBoolean("confirm", false);
         String expect = byIndex ? cmd.optString("expect", "").trim() : "";
         String selector = byIndex
@@ -552,13 +758,16 @@ public final class BrowserAutomationEngine {
                 + "  }"
                 + "}"
                 + "if(!el) return JSON.stringify({ok:false, error:'要素が見つかりません: '+sel});"
-                + JS_CLICK_BODY
+                + (cfg.humanMode ? JS_HUMAN_CLICK_PREPARE : JS_CLICK_BODY)
                 + "})()";
         JSONObject res = evalJsonObject(wv, js);
+        if (cfg.humanMode && res.optBoolean("humanPrepare", false)) {
+            res = finishHumanClick(wv, res);
+        }
         return afterClick(wv, cmd, res);
     }
 
-    private static JSONObject handleClickText(WebView wv, JSONObject cmd) throws Exception {
+    private static JSONObject handleClickText(WebView wv, BridgeConfig cfg, JSONObject cmd) throws Exception {
         String text = cmd.optString("text", "").trim();
         if (text.isEmpty()) {
             return err("text が必要です");
@@ -586,9 +795,12 @@ public final class BrowserAutomationEngine {
                 + "  return JSON.stringify({ok:false, ambiguous:true, candidates:cands, error:'「'+text+'」の候補が'+pool.length+'件あります。ctx を見て click の番号で選び直してください'});"
                 + "}"
                 + "var el=pool[0];"
-                + JS_CLICK_BODY
+                + (cfg.humanMode ? JS_HUMAN_CLICK_PREPARE : JS_CLICK_BODY)
                 + "})()";
         JSONObject res = evalJsonObject(wv, js);
+        if (cfg.humanMode && res.optBoolean("humanPrepare", false)) {
+            res = finishHumanClick(wv, res);
+        }
         return afterClick(wv, cmd, res);
     }
 
@@ -603,7 +815,7 @@ public final class BrowserAutomationEngine {
         return res;
     }
 
-    private static JSONObject handleType(WebView wv, JSONObject cmd, boolean byIndex) throws Exception {
+    private static JSONObject handleType(WebView wv, BridgeConfig cfg, JSONObject cmd, boolean byIndex) throws Exception {
         String selector = byIndex
                 ? "[data-house-idx=\"" + cmd.optInt("index", -1) + "\"]"
                 : cmd.optString("selector", "");
@@ -633,12 +845,16 @@ public final class BrowserAutomationEngine {
                 + "  }"
                 + "}"
                 + "if(!el) return JSON.stringify({ok:false, error:'入力要素が見つかりません: '+sel});"
-                + JS_TYPE_BODY
+                + (cfg.humanMode ? JS_HUMAN_TYPE_PREPARE : JS_TYPE_BODY)
                 + "})()";
-        return evalJsonObject(wv, js);
+        JSONObject res = evalJsonObject(wv, js);
+        if (cfg.humanMode && res.optBoolean("humanPrepare", false)) {
+            res = finishHumanType(wv, text, submit);
+        }
+        return res;
     }
 
-    private static JSONObject handleTypeText(WebView wv, JSONObject cmd) throws Exception {
+    private static JSONObject handleTypeText(WebView wv, BridgeConfig cfg, JSONObject cmd) throws Exception {
         String find = cmd.optString("text", "").trim();
         if (find.isEmpty()) {
             return err("text（探すラベル）が必要です");
@@ -667,16 +883,36 @@ public final class BrowserAutomationEngine {
                 + "  return JSON.stringify({ok:false, ambiguous:true, candidates:cands, error:'入力欄「'+text+'」の候補が'+pool.length+'件あります'});"
                 + "}"
                 + "var el=pool[0];"
-                + JS_TYPE_BODY
+                + (cfg.humanMode ? JS_HUMAN_TYPE_PREPARE : JS_TYPE_BODY)
                 + "})()";
-        return evalJsonObject(wv, js);
+        JSONObject res = evalJsonObject(wv, js);
+        if (cfg.humanMode && res.optBoolean("humanPrepare", false)) {
+            res = finishHumanType(wv, value, submit);
+        }
+        return res;
     }
 
-    private static JSONObject handleScroll(WebView wv, JSONObject cmd) throws Exception {
+    private static JSONObject handleScroll(WebView wv, BridgeConfig cfg, JSONObject cmd) throws Exception {
         int dy = cmd.optInt("dy", 600);
-        String js = "(function(){ window.scrollBy(0," + dy + "); "
-                + "return JSON.stringify({ok:true, scrollY:window.scrollY, url:location.href}); })()";
-        return evalJsonObject(wv, js);
+        if (!cfg.humanMode) {
+            String js = "(function(){ window.scrollBy(0," + dy + "); "
+                    + "return JSON.stringify({ok:true, scrollY:window.scrollY, url:location.href}); })()";
+            return evalJsonObject(wv, js);
+        }
+        int parts = (int) randMs(3, 5);
+        JSONObject res = null;
+        int done = 0;
+        for (int i = 0; i < parts; i++) {
+            int step = (i == parts - 1) ? dy - done : dy / parts;
+            done += step;
+            String js = "(function(){ window.scrollBy(0," + step + "); "
+                    + "return JSON.stringify({ok:true, scrollY:window.scrollY, url:location.href}); })()";
+            res = evalJsonObject(wv, js);
+            if (i < parts - 1) Thread.sleep(randMs(40, 80));
+        }
+        Thread.sleep(randMs(250, 450));
+        if (res != null) res.put("human", true);
+        return res;
     }
 
     private static JSONObject handleNav(final WebView wv, final String dir) throws Exception {
