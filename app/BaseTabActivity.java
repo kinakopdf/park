@@ -600,6 +600,25 @@ public abstract class BaseTabActivity extends Activity {
             }
 
             @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view,
+                                                              WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                if ("muse.ai".equals(uri.getHost())
+                        && "/__park_bg__.jpg".equals(uri.getPath())) {
+                    java.io.File img = ChatBgConfig.imageFile(
+                            BaseTabActivity.this, tabIndex());
+                    if (img.exists()) {
+                        try {
+                            return new WebResourceResponse("image/jpeg", null,
+                                    new java.io.FileInputStream(img));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 holder.noteUrl(false, url);
@@ -615,6 +634,16 @@ public abstract class BaseTabActivity extends Activity {
                 super.doUpdateVisitedHistory(view, url, isReload);
                 // SPA chat switches change the URL without a page load.
                 rememberMuseUrl(url);
+                if (chatBgTintActive) {
+                    museWebView.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!isFinishing() && !isDestroyed()) {
+                                applyChatBg(true);
+                            }
+                        }
+                    }, 250);
+                }
             }
 
             @Override
@@ -1517,7 +1546,10 @@ public abstract class BaseTabActivity extends Activity {
             chatBgCfg = ChatBgConfig.load(this, tabIndex());
         }
         boolean active = chatBgCfg.isActive() && !holder.isBrowserVisible();
-        String key = active ? chatBgCfg.mode : "off";
+        String key = active ? chatBgCfg.mode + "|" + chatBgCfg.color + "|"
+                + chatBgCfg.overlayTone + "|" + chatBgCfg.overlayAlpha + "|"
+                + ChatBgConfig.imageFile(this, tabIndex()).lastModified()
+                : "off";
         if (active && ChatBgConfig.MODE_IMAGE.equals(chatBgCfg.mode)) {
             java.io.File img = ChatBgConfig.imageFile(this, tabIndex());
             if (img.exists()) {
@@ -1529,31 +1561,21 @@ public abstract class BaseTabActivity extends Activity {
                         chatBgImage.setImageBitmap(bmp);
                     }
                 }
-                chatBgImage.setVisibility(View.VISIBLE);
-                int base = "dark".equals(chatBgCfg.overlayTone)
-                        ? Color.BLACK : Color.WHITE;
-                chatBgOverlay.setBackgroundColor(Color.argb(
-                        chatBgCfg.overlayAlpha * 255 / 100,
-                        Color.red(base), Color.green(base), Color.blue(base)));
-                chatBgOverlay.setVisibility(View.VISIBLE);
+                chatBgImage.setVisibility(View.GONE);
+                chatBgOverlay.setVisibility(View.GONE);
             } else {
                 active = false;
                 key = "off";
             }
         } else if (active) {
             chatBgImage.setVisibility(View.GONE);
-            try {
-                chatBgOverlay.setBackgroundColor(Color.parseColor(chatBgCfg.color));
-            } catch (Exception e) {
-                chatBgOverlay.setBackgroundColor(Color.parseColor("#F5ECD7"));
-            }
-            chatBgOverlay.setVisibility(View.VISIBLE);
+            chatBgOverlay.setVisibility(View.GONE);
         }
         if (!active) {
             chatBgImage.setVisibility(View.GONE);
             chatBgOverlay.setVisibility(View.GONE);
         }
-        museWebView.setBackgroundColor(active ? Color.TRANSPARENT : colorRootBg);
+        museWebView.setBackgroundColor(colorRootBg);
         chatBgTintActive = active;
         // Theme colors are already pastel; wallpaper averages need softening.
         chatBgTintColor = chatBgCfg != null
@@ -1618,123 +1640,43 @@ public abstract class BaseTabActivity extends Activity {
     private void injectChatBgCss(boolean active) {
         if (museWebView == null) return;
         String js;
-        if (active) {
-            // Position-based clearing (AWS Quick review, 2026-12-11):
-            // find the composer and the message scroller, probe the
-            // margins beside the bubbles with elementsFromPoint, and
-            // mark only full-width containers inside the chat root plus
-            // the scroller's ancestor chain. Marking uses an attribute
-            // + stylesheet so SPA re-renders keep the effect.
-            js = ""
-                    + "(function(){"
-                    + "  if (window.__parkBg) { window.__parkBg.run(); return; }"
-                    + "  var A = 'data-park-bg';"
-                    + "  var st = document.getElementById('park-chat-bg');"
-                    + "  if (!st) { st = document.createElement('style'); st.id = 'park-chat-bg';"
-                    + "    (document.head || document.documentElement).appendChild(st); }"
-                    + "  st.textContent ="
-                    + "    'html,body{background:transparent!important}' +"
-                    + "    '[' + A + ']{background-color:transparent!important;background-image:none!important}' +"
-                    + "    '[' + A + ']::before,[' + A + ']::after{background-color:transparent!important;background-image:none!important}' +"
-                    + "    '[data-park-keep]{background-color:var(--park-keep)!important}';"
-                    + "  function isClear(c){ return !c || c === 'transparent' || /rgba\\([^)]*,\\s*0\\)$/.test(c); }"
-                    + "  function paints(n){ var cs = getComputedStyle(n);"
-                    + "    return !isClear(cs.backgroundColor) || (cs.backgroundImage && cs.backgroundImage !== 'none'); }"
-                    + "  function media(n){ return /^(IMG|VIDEO|CANVAS|PICTURE|svg|IFRAME)$/i.test(n.tagName); }"
-                    + "  function visible(n){ var r = n.getBoundingClientRect(); return r.width > 0 && r.height > 0; }"
-                    + "  function findComposer(){"
-                    + "    var l = document.querySelectorAll('textarea,[contenteditable=\"true\"]');"
-                    + "    for (var i = l.length - 1; i >= 0; i--) if (visible(l[i])) return l[i];"
-                    + "    return null;"
-                    + "  }"
-                    + "  function findScroller(comp){"
-                    + "    var n = comp;"
-                    + "    for (var d = 0; d < 15 && n; d++) {"
-                    + "      n = n.parentElement; if (!n) break;"
-                    + "      var best = null, bestA = 0, c = n.querySelectorAll('div,section,main,ol,ul');"
-                    + "      for (var i = 0; i < c.length; i++) {"
-                    + "        var e = c[i]; if (e.contains(comp)) continue;"
-                    + "        var oy = getComputedStyle(e).overflowY;"
-                    + "        if (oy !== 'auto' && oy !== 'scroll') continue;"
-                    + "        var r = e.getBoundingClientRect(), a = r.width * r.height;"
-                    + "        if (a > bestA) { bestA = a; best = e; }"
-                    + "      }"
-                    + "      if (best) return { scroller: best, root: n };"
-                    + "    }"
-                    + "    return null;"
-                    + "  }"
-                    + "  function run(){"
-                    + "    var comp = findComposer(); if (!comp) return;"
-                    + "    var f = findScroller(comp); if (!f) return;"
-                    + "    var sc = f.scroller, root = f.root;"
-                    + "    var sr = sc.getBoundingClientRect(), cr = comp.getBoundingClientRect();"
-                    + "    var targets = [];"
-                    + "    function add(n){ if (targets.indexOf(n) < 0) targets.push(n); }"
-                    + "    var pts = [];"
-                    + "    for (var k = 1; k <= 8; k++) {"
-                    + "      var y = sr.top + sr.height * k / 9;"
-                    + "      pts.push([sr.left + 3, y], [sr.right - 3, y]);"
-                    + "    }"
-                    + "    var cy = cr.top + cr.height / 2;"
-                    + "    pts.push([sr.left + 3, cy], [sr.right - 3, cy]);"
-                    + "    for (var p = 0; p < pts.length; p++) {"
-                    + "      var stack = document.elementsFromPoint(pts[p][0], pts[p][1]);"
-                    + "      for (var s2 = 0; s2 < stack.length; s2++) {"
-                    + "        var e = stack[s2];"
-                    + "        if (e === root || !root.contains(e)) break;"
-                    + "        if (media(e)) continue;"
-                    + "        var r = e.getBoundingClientRect();"
-                    + "        if (r.width < sr.width * 0.9) continue;"
-                    + "        var cs = getComputedStyle(e);"
-                    + "        if (parseFloat(cs.borderTopLeftRadius) >= 8 && r.width < sr.width * 0.98) continue;"
-                    + "        add(e);"
-                    + "      }"
-                    + "    }"
-                    + "    var origTop = null;"
-                    + "    for (var n = sc; n && n !== document.documentElement; n = n.parentElement) {"
-                    + "      if (n.hasAttribute(A) && n.getAttribute('data-park-orig')) origTop = n.getAttribute('data-park-orig');"
-                    + "      else if (paints(n)) { var bc = getComputedStyle(n).backgroundColor;"
-                    + "        if (!isClear(bc)) { n.setAttribute('data-park-orig', bc); origTop = bc; } }"
-                    + "      add(n);"
-                    + "    }"
-                    + "    var old = document.querySelectorAll('[' + A + ']');"
-                    + "    for (var i = 0; i < old.length; i++) if (targets.indexOf(old[i]) < 0) old[i].removeAttribute(A);"
-                    + "    for (var j = 0; j < targets.length; j++) targets[j].setAttribute(A, '1');"
-                    + "    var ks = document.querySelectorAll('[data-park-keep]');"
-                    + "    for (var q = 0; q < ks.length; q++) ks[q].removeAttribute('data-park-keep');"
-                    + "    if (origTop) {"
-                    + "      for (var a = root; a && a.parentElement && a !== document.body; a = a.parentElement) {"
-                    + "        var sib = a.parentElement.children;"
-                    + "        for (var b = 0; b < sib.length; b++) {"
-                    + "          var x = sib[b];"
-                    + "          if (x === a || x.tagName === 'STYLE' || x.tagName === 'SCRIPT' || !visible(x)) continue;"
-                    + "          if (!paints(x)) { x.style.setProperty('--park-keep', origTop); x.setAttribute('data-park-keep', '1'); }"
-                    + "        }"
-                    + "      }"
-                    + "    }"
-                    + "  }"
-                    + "  var t = null;"
-                    + "  function schedule(delay){"
-                    + "    clearTimeout(t);"
-                    + "    t = setTimeout(function(){ requestAnimationFrame(run); }, delay || 80);"
-                    + "  }"
-                    + "  var mo = new MutationObserver(function(){ schedule(80); });"
-                    + "  mo.observe(document.documentElement, { childList: true, subtree: true,"
-                    + "    attributes: true, attributeFilter: ['class', 'style'] });"
-                    + "  var onSize = function(){ schedule(50); setTimeout(run, 400); setTimeout(run, 1000); };"
-                    + "  window.addEventListener('resize', onSize);"
-                    + "  if (window.visualViewport) window.visualViewport.addEventListener('resize', onSize);"
-                    + "  if (window.ResizeObserver) new ResizeObserver(onSize).observe(document.documentElement);"
-                    + "  var wd = setInterval(run, 2000);"
-                    + "  window.__parkBg = { run: run, stop: function(){"
-                    + "    mo.disconnect(); clearInterval(wd); st.remove();"
-                    + "    var m = document.querySelectorAll('[data-park-bg],[data-park-keep]');"
-                    + "    for (var i = 0; i < m.length; i++) { m[i].removeAttribute('data-park-bg'); m[i].removeAttribute('data-park-keep'); }"
-                    + "    window.__parkBg = null; } };"
-                    + "  run();"
+        if (active && chatBgCfg != null) {
+            // mix-blend overlay (Gemini proposal): no DOM transparency
+            // surgery. A fixed, pointer-transparent layer blends the
+            // wallpaper/color over the page: multiply on light screens
+            // (white takes the wallpaper, black text stays crisp),
+            // screen on dark screens.
+            double opacity = (100 - chatBgCfg.overlayAlpha) / 100.0;
+            String blend = "dark".equals(chatBgCfg.overlayTone)
+                    ? "screen" : "multiply";
+            String bg;
+            if (ChatBgConfig.MODE_IMAGE.equals(chatBgCfg.mode)) {
+                long mtime = ChatBgConfig.imageFile(this, tabIndex())
+                        .lastModified();
+                bg = "url('https://muse.ai/__park_bg__.jpg?t=" + mtime
+                        + "') center/cover no-repeat";
+            } else {
+                String color = chatBgCfg.color;
+                if (color == null || !color.matches("#[0-9a-fA-F]{6}")) {
+                    color = "#F5ECD7";
+                }
+                bg = color;
+            }
+            js = "(function(){"
+                    + "var d=document.getElementById('park-blend-bg');"
+                    + "if(!d){d=document.createElement('div');"
+                    + "d.id='park-blend-bg';document.body.appendChild(d);}"
+                    + "d.style.cssText='position:fixed;inset:0;"
+                    + "pointer-events:none;z-index:2147483647;"
+                    + "mix-blend-mode:" + blend + ";"
+                    + "opacity:" + opacity + ";"
+                    + "background:" + bg + ";';"
                     + "})()";
         } else {
-            js = "window.__parkBg&&window.__parkBg.stop()";
+            js = "(function(){"
+                    + "var d=document.getElementById('park-blend-bg');"
+                    + "if(d)d.remove();"
+                    + "})()";
         }
         try {
             museWebView.evaluateJavascript(js, null);
