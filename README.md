@@ -49,6 +49,8 @@ GitHub のリリース（Releases）から、作者の鍵で署名した公式 A
 
 - `app/` … アプリのソースコード一式（Java、Gradle 不使用）
 - `bridge/` … Muse 側の操作道具と、Muse へそのまま渡せる説明文
+  （`bridge/SKILL.md` は、Muse がスキルとしてそのまま読み込める
+  操作手順・運用知見のまとめです）
 - `gas/` … 伝言板（Google Apps Script）のコード
 - `cloudflare/` … もう一つの伝言板（Cloudflare Workers）のコード（任意）。
   `worker.js` が Durable Objects 版（標準）、`worker-kv.js` が KV 版（旧版）
