@@ -35,6 +35,7 @@ import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
@@ -565,6 +566,12 @@ public abstract class BaseTabActivity extends Activity {
     private void configureBrowserWebView() {
         browserWebView.setWebViewClient(new WebViewClient() {
             @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view,
+                                                              WebResourceRequest request) {
+                return holder.maybeBlockAd(true, request);
+            }
+
+            @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 if (!request.isForMainFrame()) {
                     return false;
@@ -894,6 +901,7 @@ public abstract class BaseTabActivity extends Activity {
         final int ID_BRIDGE = 6;
         final int ID_UA_COMPAT = 7;
         final int ID_AUDIT = 8;
+        final int ID_ADBLOCK = 9;
 
         popup.getMenu().add(0, ID_RELOAD, 0, "再読込");
         popup.getMenu().add(0, ID_BRIDGE, 1, "自動操作ブリッジ設定（Muse VM連携）");
@@ -901,10 +909,14 @@ public abstract class BaseTabActivity extends Activity {
                 BridgeConfig.load(this, tabIndex()).uaCompat
                         ? "ブラウザ互換モード: ON（Googleログイン対策）"
                         : "ブラウザ互換モード: OFF（タップでON）");
-        popup.getMenu().add(0, ID_BATTERY, 3, "バッテリー最適化を除外（Doze対策）");
-        popup.getMenu().add(0, ID_CHROME, 4, "現在のページを外部ブラウザで開く");
-        popup.getMenu().add(0, ID_AUDIT, 5, "操作履歴（監査ログ）");
-        popup.getMenu().add(0, ID_RENAME, 6, "このタブの名前を変更");
+        popup.getMenu().add(0, ID_ADBLOCK, 3,
+                BridgeConfig.load(this, tabIndex()).adBlock
+                        ? "広告・トラッカーブロック: ON"
+                        : "広告・トラッカーブロック: OFF（タップでON）");
+        popup.getMenu().add(0, ID_BATTERY, 4, "バッテリー最適化を除外（Doze対策）");
+        popup.getMenu().add(0, ID_CHROME, 5, "現在のページを外部ブラウザで開く");
+        popup.getMenu().add(0, ID_AUDIT, 6, "操作履歴（監査ログ）");
+        popup.getMenu().add(0, ID_RENAME, 7, "このタブの名前を変更");
 
         popup.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
             @Override
@@ -937,6 +949,23 @@ public abstract class BaseTabActivity extends Activity {
                         Toast.makeText(BaseTabActivity.this, next.uaCompat
                                 ? "ブラウザ互換モードを ON にしました（Google ログイン対策）"
                                 : "ブラウザ互換モードを OFF にしました（標準の UA に戻しました）",
+                                Toast.LENGTH_SHORT).show();
+                        return true;
+                    }
+                    case ID_ADBLOCK: {
+                        BridgeConfig cur = BridgeConfig.load(
+                                BaseTabActivity.this, tabIndex());
+                        BridgeConfig next = cur.withAdBlock(!cur.adBlock);
+                        BridgeConfig.save(BaseTabActivity.this, tabIndex(), next);
+                        holder.refreshAdBlock();
+                        if (browserWebView != null
+                                && browserWebView.getUrl() != null
+                                && !browserWebView.getUrl().isEmpty()) {
+                            browserWebView.reload();
+                        }
+                        Toast.makeText(BaseTabActivity.this, next.adBlock
+                                ? "広告・トラッカーブロックを ON にしました"
+                                : "広告・トラッカーブロックを OFF にしました",
                                 Toast.LENGTH_SHORT).show();
                         return true;
                     }
@@ -1181,11 +1210,12 @@ public abstract class BaseTabActivity extends Activity {
                         if (gasUrl.isEmpty() && workersUrl.isEmpty() && !current.hasRelayChannels()) {
                             // No relay channels before or now: keep the legacy single-URL config (ntfy / custom relay).
                             next = new BridgeConfig(enabled, current.relayUrl, tok, allowEval,
-                                    "", "", current.uaCompat, allowedDomains);
+                                    "", "", current.uaCompat, allowedDomains, current.adBlock);
                         } else {
                             BridgeConfig tmp = new BridgeConfig(enabled, "", tok, allowEval, gasUrl, workersUrl);
                             next = new BridgeConfig(enabled, tmp.mainChannelUrl(), tok, allowEval,
-                                    gasUrl, workersUrl, current.uaCompat, allowedDomains);
+                                    gasUrl, workersUrl, current.uaCompat, allowedDomains,
+                                    current.adBlock);
                         }
                         BridgeConfig.save(BaseTabActivity.this, tabIndex(), next);
                         if (enabled) {

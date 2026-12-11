@@ -8,9 +8,13 @@ import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+
+import java.io.ByteArrayInputStream;
 
 /**
  * Process-local holder for a tab's two WebViews:
@@ -49,6 +53,8 @@ public final class TabWebViewHolder {
     private boolean museLoaded;
     private volatile boolean keepAliveEnabled;
     private boolean browserVisible;
+    /** Cached BridgeConfig.adBlock; refreshed on toggle (see refreshAdBlock). */
+    private volatile boolean adBlockEnabled = true;
     private KeepAliveStateListener stateListener;
     private WebViewRecreatedListener recreatedListener;
     private BridgeStateListener bridgeStateListener;
@@ -68,6 +74,41 @@ public final class TabWebViewHolder {
         this.museWebView = createConfiguredWebView(museContextWrapper);
         this.browserWebView = createConfiguredWebView(browserContextWrapper);
         applyBrowserUserAgent(browserWebView);
+        refreshAdBlock();
+    }
+
+    /** Re-reads BridgeConfig.adBlock into the cache used by maybeBlockAd. */
+    public void refreshAdBlock() {
+        adBlockEnabled = BridgeConfig.load(appContext, tabIndex).adBlock;
+    }
+
+    private static final String[] AD_DOMAINS = {
+            "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+            "googletagmanager.com", "google-analytics.com", "adservice.google.com",
+            "amazon-adsystem.com", "ads-twitter.com", "criteo.com",
+            "taboola.com", "outbrain.com",
+    };
+
+    /**
+     * Simple ad/tracker blocking for the in-app browser only. Main-frame
+     * navigations are never blocked, and the Muse view is never touched.
+     * Returns an empty response for blocked subresource requests, else null
+     * (let the request proceed normally).
+     */
+    public WebResourceResponse maybeBlockAd(boolean browser, WebResourceRequest request) {
+        if (!browser || !adBlockEnabled || request == null || request.isForMainFrame()) {
+            return null;
+        }
+        String host = request.getUrl() != null ? request.getUrl().getHost() : null;
+        if (host == null) return null;
+        host = host.toLowerCase(java.util.Locale.ROOT);
+        for (String domain : AD_DOMAINS) {
+            if (host.equals(domain) || host.endsWith("." + domain)) {
+                return new WebResourceResponse("text/plain", "utf-8",
+                        new ByteArrayInputStream(new byte[0]));
+            }
+        }
+        return null;
     }
 
     /**
@@ -217,6 +258,12 @@ public final class TabWebViewHolder {
      */
     public WebViewClient newHeadlessClient(final boolean browser) {
         return new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view,
+                                                              WebResourceRequest request) {
+                return maybeBlockAd(browser, request);
+            }
+
             @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
                 handleRenderProcessGone(browser, view);

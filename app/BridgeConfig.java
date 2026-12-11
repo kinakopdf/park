@@ -41,28 +41,41 @@ public final class BridgeConfig {
      * The user's own manual browsing is not affected.
      */
     public final String allowedDomains;
+    /**
+     * Simple ad/tracker blocking for the in-app browser only (never the
+     * Muse view, never main-frame navigations). Default ON.
+     */
+    public final boolean adBlock;
 
     public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval) {
-        this(enabled, relayUrl, token, allowEval, "", "", true, "");
+        this(enabled, relayUrl, token, allowEval, "", "", true, "", true);
     }
 
     public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval,
                         String gasUrl, String workersUrl) {
-        this(enabled, relayUrl, token, allowEval, gasUrl, workersUrl, true, "");
+        this(enabled, relayUrl, token, allowEval, gasUrl, workersUrl, true, "", true);
     }
 
     public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval,
                         String gasUrl, String workersUrl, boolean uaCompat) {
-        this(enabled, relayUrl, token, allowEval, gasUrl, workersUrl, uaCompat, "");
+        this(enabled, relayUrl, token, allowEval, gasUrl, workersUrl, uaCompat, "", true);
     }
 
     public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval,
                         String gasUrl, String workersUrl, boolean uaCompat,
                         String allowedDomains) {
+        this(enabled, relayUrl, token, allowEval, gasUrl, workersUrl, uaCompat,
+                allowedDomains, true);
+    }
+
+    public BridgeConfig(boolean enabled, String relayUrl, String token, boolean allowEval,
+                        String gasUrl, String workersUrl, boolean uaCompat,
+                        String allowedDomains, boolean adBlock) {
         this.enabled = enabled;
         this.token = token != null ? token.trim() : "";
         this.allowEval = allowEval;
         this.uaCompat = uaCompat;
+        this.adBlock = adBlock;
         this.allowedDomains = allowedDomains != null ? allowedDomains.trim() : "";
         String g = normalizeUrl(gasUrl);
         String w = normalizeUrl(workersUrl);
@@ -92,7 +105,12 @@ public final class BridgeConfig {
 
     public BridgeConfig withUaCompat(boolean value) {
         return new BridgeConfig(enabled, relayUrl, token, allowEval,
-                gasUrl, workersUrl, value, allowedDomains);
+                gasUrl, workersUrl, value, allowedDomains, adBlock);
+    }
+
+    public BridgeConfig withAdBlock(boolean value) {
+        return new BridgeConfig(enabled, relayUrl, token, allowEval,
+                gasUrl, workersUrl, uaCompat, allowedDomains, value);
     }
 
     public boolean isGasMode() {
@@ -182,8 +200,9 @@ public final class BridgeConfig {
         String workers = p.getProperty("workersUrl", "");
         boolean uaCompat = !"false".equals(p.getProperty("uaCompat", "true"));
         String allowedDomains = p.getProperty("allowedDomains", "");
+        boolean adBlock = !"false".equals(p.getProperty("adBlock", "true"));
         return new BridgeConfig(enabled, url, token, allowEval, gas, workers,
-                uaCompat, allowedDomains);
+                uaCompat, allowedDomains, adBlock);
     }
 
     public static void save(Context ctx, int tabIndex, BridgeConfig cfg) {
@@ -199,6 +218,7 @@ public final class BridgeConfig {
         p.setProperty("workersUrl", cfg.workersUrl);
         p.setProperty("uaCompat", cfg.uaCompat ? "true" : "false");
         p.setProperty("allowedDomains", cfg.allowedDomains);
+        p.setProperty("adBlock", cfg.adBlock ? "true" : "false");
         try {
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 p.store(out, "House bridge config tab" + tabIndex);
