@@ -16,13 +16,15 @@ import javax.crypto.spec.SecretKeySpec;
 /**
  * Zero-dependency E2EE helper (RFC 8439 ChaCha20 + HMAC-SHA256 Encrypt-then-MAC + GZIP).
  * Wire format (Base64 NO_WRAP):
- *   [1 byte version=1][12 bytes nonce][ciphertext...][32 bytes HMAC-SHA256(K_mac, version||nonce||ciphertext)]
+ *   [1 byte version=2][12 bytes nonce][ciphertext...][32 bytes HMAC-SHA256(K_mac, version||nonce||ciphertext)]
+ * Keys: PBKDF2-HMAC-SHA256(secret, "park-v2-kdf", 210k) master key,
+ * per-purpose sub-keys via HMAC(master, "park-v2-<purpose>").
  *
  * Compatible bit-for-bit with bridge/house_browser.py (pure Python 3 stdlib).
  */
 public final class BridgeCrypto {
 
-    private static final byte VERSION = 1;
+    private static final byte VERSION = 2;
     private static final SecureRandom RNG = new SecureRandom();
 
     /** Hard cap on decompressed payload size (zip-bomb / OOM guard). */
@@ -30,9 +32,47 @@ public final class BridgeCrypto {
 
     private BridgeCrypto() {}
 
+    private static final java.util.Map<String, byte[]> MASTER_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static byte[] masterKey(String secret) throws Exception {
+        byte[] cached = MASTER_CACHE.get(secret);
+        if (cached != null) return cached;
+        byte[] derived = pbkdf2(secret.getBytes(StandardCharsets.UTF_8),
+                "park-v2-kdf".getBytes(StandardCharsets.UTF_8), 210_000, 32);
+        MASTER_CACHE.put(secret, derived);
+        return derived;
+    }
+
+    private static byte[] subKey(String secret, String purpose) throws Exception {
+        return hmacSha256(masterKey(secret),
+                ("park-v2-" + purpose).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** PBKDF2-HMAC-SHA256 with explicit UTF-8 password bytes
+     *  (PBEKeySpec would mangle non-ASCII passphrases). */
+    private static byte[] pbkdf2(byte[] password, byte[] salt,
+                                 int iterations, int dkLen) throws Exception {
+        byte[] out = new byte[dkLen];
+        int blocks = (dkLen + 31) / 32;
+        for (int block = 1; block <= blocks; block++) {
+            byte[] msg = new byte[salt.length + 4];
+            System.arraycopy(salt, 0, msg, 0, salt.length);
+            msg[salt.length + 3] = (byte) block;
+            byte[] u = hmacSha256(password, msg);
+            byte[] t = u.clone();
+            for (int i = 1; i < iterations; i++) {
+                u = hmacSha256(password, u);
+                for (int j = 0; j < 32; j++) t[j] ^= u[j];
+            }
+            int copy = Math.min(32, dkLen - (block - 1) * 32);
+            System.arraycopy(t, 0, out, (block - 1) * 32, copy);
+        }
+        return out;
+    }
+
     public static String deriveTopic(String secret, String direction, int tabIndex) throws Exception {
-        byte[] hash = sha256(("house-v22-" + direction + ":" + secret + ":tab" + tabIndex)
-                .getBytes(StandardCharsets.UTF_8));
+        byte[] hash = subKey(secret, "topic-" + direction + "-tab" + tabIndex);
         StringBuilder sb = new StringBuilder("house-");
         sb.append(direction).append('-');
         for (int i = 0; i < 12; i++) {
@@ -43,8 +83,8 @@ public final class BridgeCrypto {
 
     public static String encryptJson(String secret, String jsonText) throws Exception {
         byte[] plain = gzip(jsonText.getBytes(StandardCharsets.UTF_8));
-        byte[] encKey = sha256(("house-v22-enc:" + secret).getBytes(StandardCharsets.UTF_8));
-        byte[] macKey = sha256(("house-v22-mac:" + secret).getBytes(StandardCharsets.UTF_8));
+        byte[] encKey = subKey(secret, "enc");
+        byte[] macKey = subKey(secret, "mac");
 
         byte[] nonce = new byte[12];
         RNG.nextBytes(nonce);
@@ -77,7 +117,7 @@ public final class BridgeCrypto {
         System.arraycopy(raw, 0, body, 0, bodyLen);
         System.arraycopy(raw, bodyLen, givenTag, 0, 32);
 
-        byte[] macKey = sha256(("house-v22-mac:" + secret).getBytes(StandardCharsets.UTF_8));
+        byte[] macKey = subKey(secret, "mac");
         byte[] expectedTag = hmacSha256(macKey, body);
         if (!MessageDigest.isEqual(givenTag, expectedTag)) {
             throw new SecurityException("MAC verification failed");
@@ -88,7 +128,7 @@ public final class BridgeCrypto {
         byte[] cipher = new byte[bodyLen - 13];
         System.arraycopy(body, 13, cipher, 0, cipher.length);
 
-        byte[] encKey = sha256(("house-v22-enc:" + secret).getBytes(StandardCharsets.UTF_8));
+        byte[] encKey = subKey(secret, "enc");
         byte[] gz = chacha20Xor(encKey, nonce, 1, cipher);
         return new String(gunzip(gz), StandardCharsets.UTF_8);
     }

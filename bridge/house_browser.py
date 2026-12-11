@@ -31,7 +31,7 @@ import urllib.request
 import uuid
 
 DEFAULT_NTFY_BASE = "https://ntfy.sh"
-VERSION_BYTE = b"\x01"
+VERSION_BYTE = b"\x02"
 MAX_PLAIN_BYTES = 512 * 1024  # decompressed payload cap (zip-bomb / OOM guard)
 MIN_SECRET_LENGTH = 16
 
@@ -76,15 +76,33 @@ def chacha20_xor(key: bytes, nonce: bytes, initial_counter: int, data: bytes) ->
     return bytes(out)
 
 
+_master_cache = {}
+
+
+def _master_key(secret: str) -> bytes:
+    # PBKDF2-HMAC-SHA256 (210k rounds): offline guessing against a
+    # captured ciphertext is deliberately expensive. Cached per process.
+    if secret not in _master_cache:
+        _master_cache[secret] = hashlib.pbkdf2_hmac(
+            "sha256", secret.encode("utf-8"), b"park-v2-kdf", 210_000, dklen=32)
+    return _master_cache[secret]
+
+
+def _sub_key(secret: str, purpose: str) -> bytes:
+    return hmac.new(_master_key(secret),
+                    f"park-v2-{purpose}".encode("utf-8"),
+                    hashlib.sha256).digest()
+
+
 def derive_topic(secret: str, direction: str, tab: int) -> str:
-    h = hashlib.sha256(f"house-v22-{direction}:{secret}:tab{tab}".encode("utf-8")).hexdigest()
+    h = _sub_key(secret, f"topic-{direction}-tab{tab}").hex()
     return f"house-{direction}-{h[:24]}"
 
 
 def encrypt_json(secret: str, obj: dict) -> str:
     plain = gzip.compress(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
-    enc_key = hashlib.sha256(f"house-v22-enc:{secret}".encode("utf-8")).digest()
-    mac_key = hashlib.sha256(f"house-v22-mac:{secret}".encode("utf-8")).digest()
+    enc_key = _sub_key(secret, "enc")
+    mac_key = _sub_key(secret, "mac")
     nonce = secrets.token_bytes(12)
     cipher = chacha20_xor(enc_key, nonce, 1, plain)
     body = VERSION_BYTE + nonce + cipher
@@ -108,13 +126,13 @@ def decrypt_json(secret: str, b64: str) -> dict:
     if raw[0:1] != VERSION_BYTE:
         raise ValueError("unsupported version")
     body, given_tag = raw[:-32], raw[-32:]
-    mac_key = hashlib.sha256(f"house-v22-mac:{secret}".encode("utf-8")).digest()
+    mac_key = _sub_key(secret, "mac")
     expected_tag = hmac.new(mac_key, body, hashlib.sha256).digest()
     if not hmac.compare_digest(given_tag, expected_tag):
         raise ValueError("MAC verification failed")
     nonce = body[1:13]
     cipher = body[13:]
-    enc_key = hashlib.sha256(f"house-v22-enc:{secret}".encode("utf-8")).digest()
+    enc_key = _sub_key(secret, "enc")
     plain = gunzip_limited(chacha20_xor(enc_key, nonce, 1, cipher))
     return json.loads(plain.decode("utf-8"))
 
