@@ -1,0 +1,1 @@
+v3.0.6 - ver3 complete. Share-intent receiving, browser compatibility mode, activity display, audit log, domain allowlist, one-line config import, lightweight screenshot, and dark mode. On/off unified into a single banner switch, renamed Park Browser.
