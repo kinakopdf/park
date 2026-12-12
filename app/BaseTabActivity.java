@@ -1398,6 +1398,8 @@ public abstract class BaseTabActivity extends Activity {
         body.setLineSpacing(0f, 1.25f);
         body.setPadding(pad, pad, pad, pad);
 
+        final android.widget.ScrollView scroll =
+                new android.widget.ScrollView(this);
         if (texts.size() >= 2) {
             LinearLayout bar = new LinearLayout(this);
             bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -1418,6 +1420,7 @@ public abstract class BaseTabActivity extends Activity {
                     if (index[0] < texts.size() - 1) index[0]++;
                     body.setText(texts.get(index[0]));
                     counter.setText((index[0] + 1) + " / " + texts.size());
+                    scroll.scrollTo(0, 0);
                 }
             });
             next.setOnClickListener(new View.OnClickListener() {
@@ -1426,14 +1429,13 @@ public abstract class BaseTabActivity extends Activity {
                     if (index[0] > 0) index[0]--;
                     body.setText(texts.get(index[0]));
                     counter.setText((index[0] + 1) + " / " + texts.size());
+                    scroll.scrollTo(0, 0);
                 }
             });
         }
         counter.setText("1 / " + texts.size());
         body.setText(texts.get(0));
 
-        android.widget.ScrollView scroll =
-                new android.widget.ScrollView(this);
         scroll.addView(body);
         root.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
