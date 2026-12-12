@@ -1,0 +1,1 @@
+Added partial-copy dialog from the menu.

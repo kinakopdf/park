@@ -1,10 +1,10 @@
-# Muse へそのまま渡す説明文・指示書（パーク v3.0.15 Google Apps Script サーバー不要版）
+# Muse へそのまま渡す説明文・指示書（パーク v3.0.16 Google Apps Script サーバー不要版）
 
 以下をそのまま自分の Muse に渡して使ってください。
 
 ---
 
-## このキット（パーク v3.0.15）の仕組み
+## このキット（パーク v3.0.16）の仕組み
 
 - **サーバー契約不要・新規登録不要・無料・固定 URL** で、あなたの VM（Muse Secure VM）とユーザーのスマホ上の「パーク」をつなぐ自動操作キットです。
 - 中継には、ユーザー自身の Google アカウントで作った **Google Apps Script（`https://script.google.com/macros/s/.../exec`）** を使います。

@@ -1224,8 +1224,10 @@ public abstract class BaseTabActivity extends Activity {
         final int ID_ADBLOCK = 9;
         final int ID_HUMAN = 10;
         final int ID_CHAT_BG = 12;
+        final int ID_PARTIAL_COPY = 13;
 
         popup.getMenu().add(0, ID_RELOAD, 0, "再読込");
+        popup.getMenu().add(0, ID_PARTIAL_COPY, 0, "文章を部分コピー");
         popup.getMenu().add(0, ID_BRIDGE, 1, "自動操作ブリッジ設定（Muse VM連携）");
         popup.getMenu().add(0, ID_UA_COMPAT, 2,
                 BridgeConfig.load(this, tabIndex()).uaCompat
@@ -1313,6 +1315,9 @@ public abstract class BaseTabActivity extends Activity {
                     case ID_CHAT_BG:
                         showChatBgDialog();
                         return true;
+                    case ID_PARTIAL_COPY:
+                        openPartialCopyDialog();
+                        return true;
                     case ID_RENAME:
                         showRenameDialog(tabIndex());
                         return true;
@@ -1322,6 +1327,140 @@ public abstract class BaseTabActivity extends Activity {
             }
         });
         popup.show();
+    }
+
+    /** 文章を部分コピー: 吹き出し本文をネイティブ画面で選択可能に表示。 */
+    private void openPartialCopyDialog() {
+        WebView active = holder.isBrowserVisible() ? browserWebView : museWebView;
+        if (active == null) return;
+        final boolean browserVisible = holder.isBrowserVisible();
+        String js = "(function(){"
+                + "var out=[];"
+                + (!browserVisible
+                    ? "var els=document.querySelectorAll('[class*=\"bubble\"]');"
+                      + "for(var i=els.length-1;i>=0&&out.length<15;i--){"
+                      + "var el=els[i];"
+                      + "if(el.querySelector('[class*=\"bubble\"]')) continue;"
+                      + "var t=(el.innerText||'').trim();"
+                      + "if(t) out.push(t.substring(0,30000));}"
+                    : "")
+                + "if(!out.length){"
+                + "var b=document.body?document.body.innerText.trim():'';"
+                + "if(b) out.push(b.substring(0,30000));}"
+                + "return JSON.stringify(out);})()";
+        active.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String value) {
+                try {
+                    String json = value;
+                    if (json == null || json.equals("null")) {
+                        throw new IllegalArgumentException("empty");
+                    }
+                    // evaluateJavascript returns a JSON-quoted string.
+                    json = new org.json.JSONTokener(json).nextValue().toString();
+                    org.json.JSONArray arr = new org.json.JSONArray(json);
+                    java.util.List<String> texts =
+                            new java.util.ArrayList<>();
+                    for (int i = 0; i < arr.length(); i++) {
+                        String t = arr.optString(i, "").trim();
+                        if (!t.isEmpty()) texts.add(t);
+                    }
+                    if (texts.isEmpty()) {
+                        throw new IllegalArgumentException("empty");
+                    }
+                    showPartialCopyDialog(texts);
+                } catch (Exception e) {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(BaseTabActivity.this,
+                                "コピーできる文章が見つかりませんでした",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                }
+            }
+        });
+    }
+
+    private void showPartialCopyDialog(final java.util.List<String> texts) {
+        if (isFinishing() || isDestroyed()) return;
+        final int[] index = {0};
+        float density = getResources().getDisplayMetrics().density;
+        int pad = (int) (16 * density);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+
+        final android.widget.TextView counter =
+                new android.widget.TextView(this);
+        final android.widget.TextView body =
+                new android.widget.TextView(this);
+        body.setTextIsSelectable(true);
+        body.setTextSize(15f);
+        body.setLineSpacing(0f, 1.25f);
+        body.setPadding(pad, pad, pad, pad);
+
+        if (texts.size() >= 2) {
+            LinearLayout bar = new LinearLayout(this);
+            bar.setOrientation(LinearLayout.HORIZONTAL);
+            bar.setGravity(android.view.Gravity.CENTER);
+            android.widget.Button prev = new android.widget.Button(this);
+            prev.setText("◀ 前の発言");
+            counter.setGravity(android.view.Gravity.CENTER);
+            counter.setPadding(pad, 0, pad, 0);
+            android.widget.Button next = new android.widget.Button(this);
+            next.setText("次の発言 ▶");
+            bar.addView(prev);
+            bar.addView(counter);
+            bar.addView(next);
+            root.addView(bar);
+            prev.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (index[0] < texts.size() - 1) index[0]++;
+                    body.setText(texts.get(index[0]));
+                    counter.setText((index[0] + 1) + " / " + texts.size());
+                }
+            });
+            next.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (index[0] > 0) index[0]--;
+                    body.setText(texts.get(index[0]));
+                    counter.setText((index[0] + 1) + " / " + texts.size());
+                }
+            });
+        }
+        counter.setText("1 / " + texts.size());
+        body.setText(texts.get(0));
+
+        android.widget.ScrollView scroll =
+                new android.widget.ScrollView(this);
+        scroll.addView(body);
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("文章を部分コピー")
+                .setView(root)
+                .setPositiveButton("全文コピー",
+                        new android.content.DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(
+                                    android.content.DialogInterface d, int w) {
+                                android.content.ClipboardManager cm =
+                                        (android.content.ClipboardManager)
+                                                getSystemService(CLIPBOARD_SERVICE);
+                                if (cm != null) {
+                                    cm.setPrimaryClip(android.content.ClipData
+                                            .newPlainText("park",
+                                                    texts.get(index[0])));
+                                }
+                                Toast.makeText(BaseTabActivity.this,
+                                        "全文をコピーしました",
+                                        Toast.LENGTH_SHORT).show();
+                            }
+                        })
+                .setNegativeButton("閉じる", null)
+                .show();
     }
 
     private void requestStartKeepAlive() {
